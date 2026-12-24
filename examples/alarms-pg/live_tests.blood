@@ -1,0 +1,83 @@
+/// Runs the checked queries through `sql.pg`, so the structs hold what the driver really gives.
+namespace alarms
+
+const ROWS: str = """
+    INSERT INTO site (id, name) VALUES ('s1', 'Harbour');
+    INSERT INTO device (id, site_id, serial_number, label, state, battery_percent, settings, installed_on)
+    VALUES ('d1', 's1', 'n1', 'Pump', 'online', 81.5, '{"unit":"bar"}', '2026-01-02'), ('d2', 's1', 'n2', 'Valve', 'offline', NULL, NULL, NULL);
+    INSERT INTO alarm (id, device_id, rule, message, downtime_seconds, labels) VALUES ('a1', 'd1', 'pressure', 'Pressure low', 60, '{urgent,NULL}');
+    """
+
+/// The SQL of a query, by the name in its header.
+priv fn sql_of(name: str) -> str needs { std.sys.Fs } fails { reylo_blood.Fault } {
+    for f in reylo_blood.read_tree("examples/alarms-pg/queries", ".sql")? {
+        for q in reylo_blood.QueryFile.parse(f.file, f.text).queries {
+            if q.name == name { return q.sql.clone() }
+        }
+    }
+    fail reylo_blood.Fault { message: "no query $name" }
+}
+
+priv fn run_queries() -> Vec<str> needs { std.sys.Fs, sql.Db } fails { reylo_blood.Fault, sql.Error } {
+    let out: Vec<str> = []
+    let made = sql.query_one<RaisedRow>(sql_of("RaiseAlarm")?, [sql.text("a2"), sql.text("d1"), sql.text("heat"), sql.text("Too hot")])?
+    out.push("raised ${made.id.value} ${made.state}")
+    let open = sql.query_opt<RepeatsRow>(sql_of("UnresolvedForRule")?, [sql.text("d1"), sql.text("pressure")])?
+    out.push("unresolved ${open.is_some()}")
+    if sql.query_opt<AcknowledgedRow>(sql_of("AcknowledgeAlarm")?, [sql.text("a1"), sql.text("sam")])? is .Some(row) { out.push("acknowledged ${row.state} ${row.acknowledged_at.is_some()}") }
+    if sql.query_opt<AlarmRow>(sql_of("FindAlarm")?, [sql.text("a1")])? is .Some(row) { out.push("found ${row.message} ${row.acknowledged_by} ${row.snoozed_until.is_none()} ${row.labels.items}") }
+    let totals = sql.query_one<TotalsRow>(sql_of("AlarmTotals")?, [sql.text("d2")])?
+    out.push("totals ${totals.alarms} ${totals.downtime_seconds} ${totals.last_raised_at.is_none()}")
+    for d in sql.query_as<DeviceAlarmRow>(sql_of("DevicesWithAlarms")?, [sql.text("s1")])? { out.push("device ${d.label} ${d.alarm_id.is_some()} ${d.alarm_state}") }
+    let device = sql.query_one<DeviceRow>(sql_of("FindDevice")?, [sql.text("d1")])?
+    out.push("device ${device.site_id.value} ${device.state} ${device.battery_percent} ${device.settings.is_some()} ${device.installed_on.is_some()}")
+    out.push("resolved ${sql.exec(sql_of("ResolveAlarmsOfDevice")?, [sql.text("d1")])?}")
+    out
+}
+
+/// Everything that can fail, so the test drops its database before it asserts.
+priv fn answers(url: str, name: str) -> Vec<str> needs { std.sys.Host } fails { reylo_blood.Fault } {
+    let conn = reylo_blood.connect_local(url, "", name)?
+    defer conn.close()
+    for m in reylo_blood.read_migrations("examples/alarms-pg/migrations")? { reylo_blood.run_script(mut conn, m.file, m.text)? }
+    reylo_blood.run_script(mut conn, "rows", ROWS)?
+    let config = try { pg.Config.from_url(url)? } catch { e => fail reylo_blood.Fault { message: "url: $e" } }
+    config.sslmode = .Disable
+    config.database = name.clone()
+    try {
+        provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(config)) } { run_queries()? }
+    } catch {
+        reylo_blood.Fault { message } => fail reylo_blood.Fault { message: message.clone() },
+        e => fail reylo_blood.Fault { message: "sql: $e" },
+    }
+}
+
+priv fn in_scratch() -> Vec<str> needs { std.sys.Host } fails { reylo_blood.Fault } {
+    let url = std.sys.Env.var("REYLO_BLOOD_TEST_URL") ?? "postgres://${std.sys.Env.var("USER") ?? "postgres"}@localhost:5432/postgres"
+    let admin = reylo_blood.connect_local(url, "", "")?
+    defer admin.close()
+    let name = reylo_blood.scratch_name()?
+    reylo_blood.create_scratch(mut admin, name)?
+    let found = try answers(url, name)
+    reylo_blood.drop_scratch(mut admin, name)?
+    found?
+}
+
+@tag("live")
+test "every query runs and decodes into its struct" {
+    provide { std.sys.Host } {
+        let found = try { std.text.join(in_scratch()?, "\n") } catch { reylo_blood.Fault { message } => message }
+        std.test.assert_eq_str("rows", found, std.text.join([
+            "raised a2 AlarmState.Raised",
+            "unresolved true",
+            "acknowledged AlarmState.Acknowledged true",
+            "found Pressure low Option.Some { value: sam } true [Option.Some { value: urgent }, Option.None]",
+            "totals 0 Option.None true",
+            "device Pump true Option.Some { value: AlarmState.Acknowledged }",
+            "device Pump true Option.Some { value: AlarmState.Raised }",
+            "device Valve false Option.None",
+            "device s1 DeviceState.Online Option.Some { value: 81.5 } true true",
+            "resolved 2",
+        ], "\n"))
+    }
+}

@@ -1,0 +1,46 @@
+namespace reylo_blood
+
+const TWO_QUERIES: str = """
+    -- Cases of one tenant.
+    -- name: ActiveOrders :many
+    -- params: app.P
+    -- row: app.R
+    -- the newest first
+    SELECT ';', E'it\\'s', $$$$-- name: Not :many$$$$, "-- name: Nor" /* ; -- name: This :one */
+    FROM t; -- the end
+
+    -- name: Close :exec
+    UPDATE t SET a = 1
+    """
+
+test "headers, statements and lines are read; quotes and comments are not headers" {
+    let f = QueryFile.parse("q.sql", TWO_QUERIES)
+    assert f.problems.len() == 0 && f.queries.len() == 2
+    assert f.queries[0].name == "ActiveOrders" && f.queries[0].rows == Rows.Many && f.queries[0].line == 2
+    assert f.queries[0].sql.starts_with("-- the newest") && f.queries[0].sql.ends_with("FROM t")
+    assert f.queries[0].sql_line == 5
+    assert f.queries[0].row is .Some(r) && r.name == "app.R" && r.line == 4
+    assert f.queries[1].rows == Rows.Exec && f.queries[1].params.is_none() && f.queries[1].line == 9
+}
+
+priv fn problem_of(src: str) -> str {
+    let f = QueryFile.parse("q.sql", src)
+    std.text.join(["${p.line}: ${p.message}" for p in f.problems], "|")
+}
+
+test "a query that cannot be read is named, not skipped" {
+    assert problem_of("SELECT 1") == "1: SQL before the first `-- name:` header would never be checked"
+    assert problem_of("-- nothing") == "1: no query: a query starts with `-- name: Name :many`"
+    assert problem_of("\n-- name: A :few\nSELECT 1") == "2: expected `-- name: Name` and one of :one, :optional, :many, :exec; found `A :few`"
+    assert problem_of("-- name: A :many\n-- only this") == "1: A: no SQL under the header"
+    assert problem_of("-- name: A :many\nSELECT 1;\nSELECT 2") == "2: A: more than one statement; give each its own header"
+    assert problem_of("-- name: A :many\n-- row: x.A\n-- row: x.B\nSELECT 1") == "3: A: a second `-- row: x.B`; a query has one of each"
+    assert problem_of("-- name: A :many\n-- params: x.A\n-- params: x.A\nSELECT 1") == "3: A: a second `-- params: x.A`; a query has one of each"
+    assert problem_of("-- name: A :many\n-- why\n-- params: x.A\nSELECT 1") == "3: A: `-- params: x.A` is not read here; put it right under `-- name:`"
+    assert problem_of("-- name: A :many\nSELECT 1\n-- row: x.A") == "3: A: `-- row: x.A` is not read here; put it right under `-- name:`"
+    assert problem_of("-- name: A :many\nSELECT 'x") == "2: a quote or comment that is never closed"
+}
+
+test "a position in characters becomes a byte" {
+    assert byte_of_char("aé b", 1) == 0 && byte_of_char("aé b", 4) == 4
+}

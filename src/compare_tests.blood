@@ -1,0 +1,166 @@
+/// Rules that need no server: the type map and the comparison with a struct.
+namespace reylo_blood
+
+const SOURCES: str = """
+    namespace app
+    pub struct AssetId { pub value: str }
+    pub struct TenantId { pub value: str }
+    pub struct Wide { pub value: str, pub more: str }
+    pub enum AssetState { Draft, AwaitingPickup }
+    pub enum Short { Draft }
+    pub enum OrderState { Draft, AwaitingPickup, Gone }
+    @derive(sql.Row)
+    pub struct Row {
+        pub id: AssetId,
+        pub note: Option<str>,
+    }
+    pub struct Params {
+        pub tenant_id: TenantId,
+        pub name: Option<str>,
+    }
+    """
+
+priv fn sources() -> Sources {
+    let s = Sources.empty()
+    s.add_file("app.blood", SOURCES)
+    s
+}
+
+priv fn catalog() -> Catalog {
+    let c = Catalog.empty()
+    c.types.insert(25, PgType { name: "text", kind: "b" })
+    c.types.insert(23, PgType { name: "integer", kind: "b" })
+    c.types.insert(1186, PgType { name: "interval", kind: "b" })
+    c.types.insert(900, PgType { name: "asset_state", kind: "e" })
+    c.enum_labels.insert(900, ["draft", "awaiting_pickup"])
+    c
+}
+
+priv fn column(name: str, type_oid: u32, not_null: bool, move brand: Brand) -> OutputColumn {
+    OutputColumn { name: name.clone(), type_oid, not_null, brand, line: 5 }
+}
+
+/// The problems of a query with these columns against `app.Row`, and params against `app.Params`.
+priv fn problems(move columns: Vec<OutputColumn>, rows: Rows, move uses: Vec<Use>) -> Vec<str> {
+    let q = Query {
+        name: "Q",
+        rows: .Many,
+        file: "q.sql",
+        line: 1,
+        params: .Some(StructRef { name: "app.Params", line: 2 }),
+        row: .Some(StructRef { name: "app.Row", line: 3 }),
+        sql: "",
+        sql_line: 4,
+    }
+    let facts = QueryFacts { columns, param_types: [25, 25], rows, uses, missing: [] }
+    ["${p.file}:${p.line}: ${p.message}" for p in compare(catalog(), sources(), q, facts)]
+}
+
+priv fn use_of(number: u64, brand: str, stored_not_null: bool) -> Use {
+    Use.Param { number, list: false, wanted: if brand.is_empty() { .Plain } else { .Id("$brand") }, column: "asset.name", stored_not_null }
+}
+
+priv fn good_columns() -> Vec<OutputColumn> { [column("id", 25, true, .Id("AssetId")), column("note", 25, false, .Plain)] }
+
+test "a query that fits its structs has no problems" {
+    assert problems(good_columns(), .Many, [use_of(1, "TenantId", false), use_of(2, "", false)]) == []
+}
+
+test "each mismatch names the line, what was expected and what was found" {
+    let uses: Vec<Use> = [use_of(1, "AssetId", false), use_of(2, "", true)]
+    assert problems([column("id", 25, false, .Id("TenantId")), column("remark", 1186, true, .Plain)], .Optional, uses) == [
+        "q.sql:1: Q: expected :optional, found :many: it gives one row or none",
+        "app.blood:10: Q: app.Row.id: expected TenantId, found AssetId",
+        "app.blood:10: Q: app.Row.id: column `id` can be null; expected Option<TenantId>, found AssetId",
+        "q.sql:5: Q: column `remark`: not supported: the Postgres type `interval`",
+        "app.blood:11: Q: app.Row.note: the query has no output column `note`",
+        "app.blood:14: Q: app.Params.tenant_id ($$1): expected AssetId, found TenantId",
+        "app.blood:15: Q: app.Params.name ($$2): asset.name is NOT NULL; expected str, found Option<str>",
+    ]
+}
+
+test "an Option on a column that is never null is a mismatch" {
+    assert problems([column("id", 25, true, .Id("AssetId")), column("note", 25, true, .Plain)], .Many, [use_of(1, "TenantId", false)]) == [
+        "app.blood:11: Q: app.Row.note: column `note` is never null; expected str, found Option<str>",
+    ]
+}
+
+test "the params struct has one field for each parameter" {
+    let q = Query { name: "Q", rows: .Exec, file: "q.sql", line: 1, params: .Some(StructRef { name: "app.Params", line: 2 }), row: .None, sql: "", sql_line: 4 }
+    let facts = QueryFacts { columns: [], param_types: [25, 25, 25], rows: .Exec, uses: [use_of(1, "TenantId", false)], missing: [] }
+    assert [p.message.clone() for p in compare(catalog(), sources(), q, facts)] == ["Q: app.Params has 2 fields for 3 parameters; field n is $$n"]
+}
+
+test "one parameter cannot have two id types" {
+    let uses: Vec<Use> = [use_of(1, "AssetId", false), use_of(1, "TenantId", false)]
+    assert problems(good_columns(), .Many, uses) == ["q.sql:1: Q: $$1 is used as AssetId and as TenantId"]
+}
+
+test "a column without a field gets a suggestion, with r# where Blood needs it" {
+    let columns = good_columns()
+    columns.push(column("region", 23, true, .Plain))
+    columns.push(column("type", 25, false, .Plain))
+    columns.push(column("note", 25, false, .Plain))
+    assert problems(move columns, .Many, []) == [
+        "q.sql:5: Q: column `region` has no field in app.Row; expected `r#region: i32`",
+        "q.sql:5: Q: column `type` has no field in app.Row; expected `type: Option<str>`",
+        "q.sql:5: Q: two output columns are called `note`; name one with AS",
+        "app.blood:14: Q: app.Params.tenant_id ($$1): expected str, found TenantId",
+    ]
+}
+
+priv fn verdict(type_oid: u32, brand: Brand, found: str) -> str {
+    try { mismatch(sources(), "app", found, blood_type(catalog(), type_oid, brand)?) ?? "fits" } catch { Refusal { what, .. } => "refused: $what" }
+}
+
+test "a type fits by its full name, an id type by its brand, an enum by its variants" {
+    assert verdict(25, .Plain, "str") == "fits"
+    assert verdict(23, .Plain, "i64") == "expected i32, found i64"
+    assert verdict(25, .Id("AssetId"), "app.AssetId") == "fits"
+    assert verdict(25, .Id("AssetId"), "str") == "expected AssetId, found str"
+    assert verdict(25, .Plain, "AssetId") == "expected str, found AssetId"
+    assert verdict(25, .Id("Wide"), "Wide") == "Wide must be a struct with one `str` field to be an id type"
+    assert verdict(23, .Id("AssetId"), "AssetId") == "refused: the brand AssetId on a column of type `integer` (a brand holds text)"
+    assert verdict(900, .Plain, "AssetState") == "fits"
+    assert verdict(900, .Plain, "str") == "expected an enum for `asset_state` such as AssetState, found str"
+    assert verdict(900, .Plain, "OrderState") == "expected AssetState (the enum for `asset_state`), found OrderState"
+    assert verdict(1, .Plain, "str") == "refused: the Postgres type with oid 1"
+}
+
+test "enum variants follow the labels, and a label that is no name is refused" {
+    let labels = BloodType.Labels { pg_name: "short", labels: ["draft", "on hold"] }
+    assert mismatch(sources(), "app", "Short", labels) == Option<str>.Some("label `on hold` of `short` cannot be a Blood variant")
+    let twice = Sources.empty()
+    twice.add_file("t.blood", "namespace app\nenum Short { DrAft }")
+    let missing = BloodType.Labels { pg_name: "short", labels: ["draft", "paid"] }
+    assert mismatch(sources(), "app", "Short", missing) == Option<str>.Some("Short has no variant Paid for label `paid` of `short`")
+    let same = BloodType.Labels { pg_name: "short", labels: ["dr_aft", "dr__aft"] }
+    assert mismatch(twice, "app", "Short", same) == Option<str>.Some("two labels of `short` become the variant DrAft, `dr__aft` is the second")
+    let extra = BloodType.Labels { pg_name: "asset_state", labels: ["draft"] }
+    assert mismatch(sources(), "app", "AssetState", extra) == Option<str>.Some("AssetState has a variant AwaitingPickup that `asset_state` has no label for")
+}
+
+test "every supported Postgres type has one Blood type" {
+    let pairs = ["$name=${plain_type(name) ?? "none"}" for name in [
+        "boolean", "smallint", "integer", "bigint", "real", "double precision", "text", "character varying", "bytea",
+        "timestamp with time zone", "date", "uuid", "numeric", "jsonb", "text[]", "timestamp without time zone", "money",
+    ]]
+    assert pairs == [
+        "boolean=bool", "smallint=i16", "integer=i32", "bigint=i64", "real=f32", "double precision=f64", "text=str",
+        "character varying=str", "bytea=Vec<u8>", "timestamp with time zone=reylo_blood.Timestamptz", "date=reylo_blood.Date",
+        "uuid=reylo_blood.Uuid", "numeric=reylo_blood.Numeric", "jsonb=reylo_blood.Jsonb", "text[]=reylo_blood.TextArray",
+        "timestamp without time zone=none", "money=none",
+    ]
+}
+
+/// The values Postgres can send that the types of `pkg/pg` do not hold. Each one is an error when
+/// the query runs, never another value.
+test "values that do not decode are errors" {
+    let moment: Timestamptz = sql.FromVal.from_val(sql.text("1970-01-01 00:00:01+00"))?
+    assert moment.value.micros == 1000000
+    for text in ["infinity", "-infinity", "0044-03-15 00:00:00+00 BC", "10000-01-01 00:00:00+00"] {
+        assert (try sql.FromVal.from_val<Timestamptz>(sql.text(text))).is_err()
+    }
+    for text in ["infinity", "0044-03-15 BC", "10000-01-01"] { assert (try sql.FromVal.from_val<Date>(sql.text(text))).is_err() }
+    for text in ["{{a,b},{c,d}}", "[2:3]={a,b}"] { assert (try sql.FromVal.from_val<TextArray>(sql.text(text))).is_err() }
+}

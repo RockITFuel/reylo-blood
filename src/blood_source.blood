@@ -1,0 +1,264 @@
+/// Reads the structs and enums out of `.blood` sources, with their lines. The lexer is
+/// `pkg/syntax`; `blood show --json` gives a struct as text without a file or a line per field.
+namespace reylo_blood
+
+pub struct SourceField {
+    /// The name without `r#`: the raw prefix is spelling, not part of the name.
+    pub name: str,
+    /// The SQL column `@derive(sql.Row)` reads for this field.
+    pub column: str,
+    /// The type as written, without spaces and without `std.`.
+    pub ty: str,
+    pub line: u64,
+}
+
+pub struct SourceType {
+    /// Namespace and name.
+    pub full: str,
+    /// The namespace its field types are read in.
+    pub home: str,
+    pub file: str,
+    pub line: u64,
+    pub derives: Vec<str>,
+    pub body: SourceBody,
+}
+
+pub enum SourceBody {
+    Struct(Vec<SourceField>),
+    Enum { variants: Vec<str>, plain: bool },
+    /// Declared in a form this reader does not take, with the reason.
+    Unsupported(str),
+}
+
+/// Every struct and enum of the sources, by full name.
+pub struct Sources {
+    pub types: Vec<SourceType>,
+}
+
+priv struct Lexeme {
+    text: str,
+    line: u64,
+    literal: bool,
+}
+
+priv fn starts_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '@' || b >= 128 }
+
+priv fn lex_source(src: str) -> Vec<Lexeme> {
+    let lexer = syntax.start("blood")
+    let out: Vec<Lexeme> = []
+    let line: u64 = 0
+    for text in src.lines() {
+        line += 1
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, text, mut spans)
+        for s in spans {
+            if s.tone is .Space | .Comment { continue }
+            let literal = s.tone is .StringLit
+            // The lexer joins neighbouring brackets and commas (`),`) into one span.
+            let step = if literal || starts_word(text.byte(s.start)) { s.end - s.start } else { 1 }
+            let at = s.start
+            while at < s.end {
+                let piece: view str = text[at..at + step]
+                out.push(Lexeme { text: piece.to_owned(), line, literal })
+                at += step
+            }
+        }
+    }
+    out
+}
+
+pub fn strip_raw(name: view str) -> str {
+    let bare: view str = if name.starts_with("r#") { name[2..] } else { name }
+    bare.to_owned()
+}
+
+/// Words that a field cannot be named without `r#`, found by compiling each keyword of v0.0.19.
+const RAW_WORDS: [str; 27] = [
+    "Self", "break", "const", "continue", "else", "ensures", "enum", "false", "fn", "for", "if", "let", "loop", "match",
+    "move", "mut", "namespace", "priv", "recur", "region", "requires", "return", "self", "struct", "test", "true", "while",
+]
+
+/// The way to write a column as a Blood field.
+pub fn field_spelling(column: view str) -> str {
+    for w in RAW_WORDS {
+        if w == column { return "r#$column" }
+    }
+    column.to_owned()
+}
+
+priv fn text_at(tokens: Vec<Lexeme>, i: u64) -> view str {
+    if tokens.get_view(i) is .Some(t) && !t.literal { t.text } else { "" }
+}
+
+priv fn is_open(t: str) -> bool { t == "{" || t == "(" || t == "[" }
+priv fn is_close(t: str) -> bool { t == "}" || t == ")" || t == "]" }
+
+/// The index after the bracket that closes the one at `at`.
+priv fn after_group(tokens: Vec<Lexeme>, at: u64) -> u64 {
+    let depth: u64 = 0
+    for i in at..tokens.len() {
+        let t = text_at(tokens, i)
+        if is_open(t) { depth += 1 }
+        if is_close(t) {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+    }
+    tokens.len()
+}
+
+priv fn read_dotted(tokens: Vec<Lexeme>, mut i: u64) -> str {
+    let out: str = strip_raw(text_at(tokens, i))
+    i += 1
+    while text_at(tokens, i) == "." {
+        out.push(".")
+        out.push(strip_raw(text_at(tokens, i + 1)))
+        i += 2
+    }
+    out
+}
+
+pub fn Sources.empty() -> Sources { Sources { types: [] } }
+
+pub fn Sources.add_file(mut s: Sources, file: str, src: str) {
+    let tokens = lex_source(src)
+    let namespace_name = ""
+    let derives: Vec<str> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        let t = text_at(tokens, i)
+        if t == "namespace" {
+            i += 1
+            namespace_name = read_dotted(tokens, mut i)
+        } else if t == "@derive" {
+            let end = after_group(tokens, i + 1)
+            i += 2
+            while i + 1 < end {
+                derives.push(read_dotted(tokens, mut i))
+                if text_at(tokens, i) == "," { i += 1 }
+            }
+            i = end
+        } else if t == "struct" || t == "enum" {
+            let line = tokens[i].line
+            let is_struct = t == "struct"
+            let short = strip_raw(text_at(tokens, i + 1))
+            i += 2
+            let body: SourceBody = if text_at(tokens, i) != "{" {
+                .Unsupported("it is not a plain `{ ... }` declaration (type parameters are not supported)")
+            } else {
+                let end = after_group(tokens, i)
+                let inner = if is_struct { read_fields(tokens, i + 1, end - 1) } else { read_variants(tokens, i + 1, end - 1) }
+                i = end
+                move inner
+            }
+            s.add_type(SourceType {
+                full: if namespace_name.is_empty() { short.clone() } else { "$namespace_name.$short" },
+                home: namespace_name.clone(),
+                file: file.clone(),
+                line,
+                derives: std.mem.replace(mut derives, []),
+                body,
+            })
+        } else if is_open(t) {
+            i = after_group(tokens, i)
+        } else {
+            if t == "fn" || t == "impl" || t == "test" || t == "const" { derives.clear() }
+            i += 1
+        }
+    }
+}
+
+/// Two declarations with one name: nothing says which one the program uses, so neither counts.
+priv fn Sources.add_type(mut s: Sources, move added: SourceType) {
+    for i in 0..s.types.len() {
+        if s.types[i].full == added.full {
+            s.types[i].body = .Unsupported("it is declared twice, also at ${added.file}:${added.line}")
+            return
+        }
+    }
+    s.types.push(move added)
+}
+
+priv fn read_fields(tokens: Vec<Lexeme>, from: u64, end: u64) -> SourceBody {
+    let fields: Vec<SourceField> = []
+    let column: Option<str> = .None
+    let i = from
+    while i < end {
+        let t = text_at(tokens, i)
+        if t == "," || t == "pub" || t == "priv" {
+            i += 1
+        } else if t.starts_with("@") {
+            let close = i + 1
+            while close < end && text_at(tokens, close) != "(" { close += 1 }
+            close = after_group(tokens, close)
+            // Only the row decoder reads its own `column:`; `@sql.Patch(column: ..)` is about writes.
+            let at = i
+            let is_row = read_dotted(tokens, mut at) == "@sql.Row"
+            for k in at..close {
+                if is_row && text_at(tokens, k) == "column" && text_at(tokens, k + 1) == ":" && k + 2 < close {
+                    column = .Some(tokens[k + 2].text.replace("\"", ""))
+                }
+            }
+            i = close
+        } else {
+            if text_at(tokens, i + 1) != ":" { return .Unsupported("field `$t` cannot be read") }
+            let line = tokens[i].line
+            let name = strip_raw(t)
+            i += 2
+            let ty = read_type(tokens, mut i, end)
+            let named = std.mem.replace(mut column, .None)
+            fields.push(SourceField { name: name.clone(), column: named ?? name, ty, line })
+        }
+    }
+    .Struct(move fields)
+}
+
+/// A type ends at a comma, a default, or the end of its line, outside every bracket. A default is
+/// skipped up to the same places.
+priv fn read_type(tokens: Vec<Lexeme>, mut i: u64, end: u64) -> str {
+    let out = ""
+    let depth: u64 = 0
+    let in_default = false
+    while i < end {
+        let t = text_at(tokens, i)
+        if depth == 0 && (t == "," || tokens[i].line != tokens[i - 1].line) { break }
+        if depth == 0 && t == "=" { in_default = true }
+        if is_open(t) || t == "<" { depth += 1 }
+        if is_close(t) || t == ">" { depth -= 1 }
+        if !in_default { out.push(strip_raw(t)) }
+        i += 1
+    }
+    out.replace("std.", "")
+}
+
+priv fn read_variants(tokens: Vec<Lexeme>, from: u64, end: u64) -> SourceBody {
+    let variants: Vec<str> = []
+    let plain = true
+    let i = from
+    while i < end {
+        let t = text_at(tokens, i)
+        if is_open(t) {
+            plain = false
+            i = after_group(tokens, i)
+        } else {
+            if t != "," { variants.push(strip_raw(t)) }
+            i += 1
+        }
+    }
+    .Enum { variants: move variants, plain }
+}
+
+/// The type a name in `from_namespace` stands for: a dotted name is a full path, a bare one is
+/// in the same namespace.
+pub fn Sources.find(s: Sources, from_namespace: str, name: str) -> Option<view SourceType> from { s } {
+    let full = if name.contains(".") || from_namespace.is_empty() { name.clone() } else { "$from_namespace.$name" }
+    for i in 0..s.types.len() {
+        if s.types[i].full == full { return .Some(s.types[i]) }
+    }
+    .None
+}
+
+pub fn last_segment(full: str) -> str {
+    let parts = full.split(".")
+    parts[parts.len() - 1].clone()
+}

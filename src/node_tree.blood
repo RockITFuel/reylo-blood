@@ -1,0 +1,194 @@
+/// Reader for `pg_node_tree`, the text form in which Postgres stores an analysed query.
+/// Reading a label that is not there is a refusal, so a tree from another server version can
+/// never be taken for "no outer join" or "no predicate".
+namespace reylo_blood
+
+/// Something the checker does not support, by name. `at` is the byte offset in the SQL that was
+/// sent, or negative when Postgres gave none.
+@derive(Eq, Show)
+pub struct Refusal {
+    pub what: str,
+    pub at: i64 = -1,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NodeShape { Null, Atom, List, Record }
+
+pub struct Node {
+    pub shape: NodeShape,
+    /// The value of an atom, or the tag of a record.
+    pub text: str = "",
+    pub labels: Vec<str> = [],
+    pub items: Vec<u32> = [],
+}
+
+/// Nodes refer to each other by index. Index 0 is always the null node.
+pub struct NodeTree {
+    pub nodes: Vec<Node>,
+    pub root: u32,
+}
+
+const MAX_DEPTH: u64 = 400
+
+pub fn NodeTree.empty() -> NodeTree {
+    NodeTree { nodes: [Node { shape: .Null }], root: 0 }
+}
+
+pub fn NodeTree.parse(src: str) -> NodeTree fails { Refusal } {
+    let tree = NodeTree.empty()
+    let at: u64 = 0
+    tree.root = read_value(src, mut at, mut tree, 0)?
+    skip_blanks(src, mut at)
+    if at != src.len() { fail bad_tree("text after the end", at) }
+    tree
+}
+
+priv fn bad_tree(why: str, at: u64) -> Refusal {
+    Refusal { what: "a query tree that cannot be read ($why at byte $at)" }
+}
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' }
+
+priv fn is_delimiter(b: u8) -> bool { is_blank(b) || b == '(' || b == ')' || b == '{' || b == '}' }
+
+priv fn skip_blanks(src: str, mut at: u64) {
+    while at < src.len() && is_blank(src.byte(at)) { at += 1 }
+}
+
+/// One lexeme up to a delimiter; a backslash keeps the byte after it.
+priv fn read_lexeme(src: str, mut at: u64) -> str {
+    let start = at
+    while at < src.len() && !is_delimiter(src.byte(at)) {
+        at += if src.byte(at) == '\\' { 2 } else { 1 }
+    }
+    if at > src.len() { at = src.len() }
+    src[start..at].clone()
+}
+
+priv fn unescape(lexeme: str) -> str {
+    if !lexeme.contains("\\") { return lexeme.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < lexeme.len() {
+        if lexeme.byte(i) == '\\' && i + 1 < lexeme.len() { i += 1 }
+        out.push_byte(lexeme.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn add_node(mut tree: NodeTree, move node: Node) -> u32 {
+    tree.nodes.push(move node)
+    (tree.nodes.len() - 1).to_u32()
+}
+
+priv fn read_value(src: str, mut at: u64, mut tree: NodeTree, depth: u64) -> u32 fails { Refusal } {
+    if depth > MAX_DEPTH { fail Refusal { what: "a query nested deeper than $MAX_DEPTH levels" } }
+    skip_blanks(src, mut at)
+    if at >= src.len() { fail bad_tree("unexpected end", at) }
+    let b = src.byte(at)
+    if b == '(' {
+        at += 1
+        return read_list(src, mut at, mut tree, depth)?
+    }
+    if b == '{' {
+        at += 1
+        return read_record(src, mut at, mut tree, depth)?
+    }
+    let lexeme = read_lexeme(src, mut at)
+    if lexeme.is_empty() { fail bad_tree("unexpected bracket", at) }
+    if lexeme == "<>" { return 0 }
+    add_node(mut tree, Node { shape: .Atom, text: unescape(lexeme) })
+}
+
+priv fn read_list(src: str, mut at: u64, mut tree: NodeTree, depth: u64) -> u32 fails { Refusal } {
+    let items: Vec<u32> = []
+    while true {
+        skip_blanks(src, mut at)
+        if at < src.len() && src.byte(at) == ')' {
+            at += 1
+            break
+        }
+        items.push(read_value(src, mut at, mut tree, depth + 1)?)
+    }
+    add_node(mut tree, Node { shape: .List, items })
+}
+
+priv fn read_record(src: str, mut at: u64, mut tree: NodeTree, depth: u64) -> u32 fails { Refusal } {
+    skip_blanks(src, mut at)
+    let node = Node { shape: .Record, text: read_lexeme(src, mut at) }
+    while true {
+        skip_blanks(src, mut at)
+        if at >= src.len() { fail bad_tree("unexpected end", at) }
+        if src.byte(at) == '}' {
+            at += 1
+            break
+        }
+        if src.byte(at) != ':' { fail bad_tree("expected a label", at) }
+        let lexeme = read_lexeme(src, mut at)
+        let label: str = lexeme[1..].clone()
+        node.labels.push(label)
+        let value = read_value(src, mut at, mut tree, depth + 1)?
+        node.items.push(value)
+        skip_blanks(src, mut at)
+        // A constant is written as its length and then its bytes: `:constvalue 4 [ 1 0 0 0 ]`.
+        while at < src.len() && src.byte(at) != ':' && src.byte(at) != '}' {
+            let extra = read_value(src, mut at, mut tree, depth + 1)?
+            if value != 0 { tree.nodes[value].items.push(extra) }
+            skip_blanks(src, mut at)
+        }
+    }
+    add_node(mut tree, move node)
+}
+
+pub fn NodeTree.node(t: NodeTree, id: u32) -> view Node { t.nodes[id] }
+
+pub fn NodeTree.is_null(t: NodeTree, id: u32) -> bool { t.nodes[id].shape is .Null }
+
+pub fn NodeTree.is_record(t: NodeTree, id: u32, tag: str) -> bool {
+    t.nodes[id].shape is .Record && t.nodes[id].text == tag
+}
+
+pub fn NodeTree.field(t: NodeTree, id: u32, label: str) -> u32 fails { Refusal } {
+    let node: view Node = t.nodes[id]
+    for i in 0..node.labels.len() {
+        if node.labels[i] == label { return node.items[i] }
+    }
+    fail Refusal { what: "a query tree without `${node.text}.$label` (another Postgres version?)" }
+}
+
+pub fn NodeTree.text(t: NodeTree, id: u32, label: str) -> str fails { Refusal } {
+    t.nodes[t.field(id, label)?].text.clone()
+}
+
+pub fn NodeTree.int(t: NodeTree, id: u32, label: str) -> i64 fails { Refusal } {
+    let raw = t.text(id, label)?
+    std.num.parse_i64(raw) ?? fail_number(label, raw)?
+}
+
+priv fn fail_number(label: str, raw: str) -> i64 fails { Refusal } {
+    fail Refusal { what: "a query tree where `$label` is `$raw`, not a number" }
+}
+
+pub fn NodeTree.oid(t: NodeTree, id: u32, label: str) -> u32 fails { Refusal } { t.int(id, label)?.to_u32() }
+
+pub fn NodeTree.flag(t: NodeTree, id: u32, label: str) -> bool fails { Refusal } { t.text(id, label)? == "true" }
+
+/// The elements of a list, or nothing for null. Postgres marks a list of numbers with a first
+/// element `i`, `o`, `x` or `b`; strings are quoted, so the mark cannot be a value.
+pub fn NodeTree.elements(t: NodeTree, id: u32) -> Vec<u32> {
+    let items: view Vec<u32> = t.nodes[id].items
+    let marked = items.len() > 0 && t.nodes[items[0]].shape is .Atom
+    [items[i] for i in 0..items.len() if !(i == 0 && marked)]
+}
+
+pub fn NodeTree.list(t: NodeTree, id: u32, label: str) -> Vec<u32> fails { Refusal } { t.elements(t.field(id, label)?) }
+
+pub fn NodeTree.numbers(t: NodeTree, id: u32, label: str) -> Vec<u64> fails { Refusal } {
+    let out: Vec<u64> = []
+    for item in t.list(id, label)? {
+        let raw: view str = t.nodes[item].text
+        out.push(std.num.parse_u64(raw) ?? fail_number(label, raw)?.to_u64())
+    }
+    out
+}

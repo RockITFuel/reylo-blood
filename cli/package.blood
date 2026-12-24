@@ -1,0 +1,9 @@
+/// The `reylo_blood` command: checks folders of migrations, queries and Blood sources.
+Package {
+    name: "reylo_cli"
+    version: "0.1.0"
+    entry: "reylo_cli.main"
+    deps: [
+        Dep { name: "reylo_blood", source: .Path { path: ".." }, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

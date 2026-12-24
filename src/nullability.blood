@@ -1,0 +1,204 @@
+/// Whether an output column can be null. Every rule here proves "never null"; what has no rule is
+/// nullable, and an expression this file does not know is refused by name.
+namespace reylo_blood
+
+/// Column `attno` of FROM item `varno` is not null in every row where `nulling` did not blank it.
+priv struct Present {
+    varno: i64,
+    attno: i64,
+    nulling: Vec<u64>,
+}
+
+/// The columns that must have a value in every row where the condition `expr` is TRUE: `x = $1`,
+/// `x > 3 + y`, `lower(x) LIKE $1`, `x IS NOT NULL`.
+priv fn needed_when_true(a: Analysis, query: u32, expr: u32, mut out: Vec<Present>) fails { Refusal } {
+    match a.tree.node(expr).text {
+        "NULLTEST" => {
+            // IS NOT NULL on a whole row looks at its fields, not at one value.
+            if a.tree.int(expr, "nulltesttype")? == 1 && !(a.tree.flag(expr, "argisrow")?) {
+                needed_for_value(a, query, a.tree.field(expr, "arg")?, mut out)?
+            }
+        }
+        // `x = ANY (list)` is never true for a null x. `x <> ALL (list)` is, for an empty list.
+        "SCALARARRAYOPEXPR" => {
+            if a.tree.flag(expr, "useOr")? && function_of(a, expr)? is .Some(f) && f.strict {
+                needed_for_value(a, query, a.tree.list(expr, "args")?[0], mut out)?
+            }
+        }
+        _ => needed_for_value(a, query, expr, mut out)?,
+    }
+}
+
+/// The columns that must have a value in every row where `expr` is not null, be it true or false.
+/// This is a weaker fact than TRUE: `x IS NOT NULL` and `x = ANY ('{}')` are false for a null `x`,
+/// and false is a value. So they prove nothing here, and nothing inside another function.
+priv fn needed_for_value(a: Analysis, query: u32, expr: u32, mut out: Vec<Present>) fails { Refusal } {
+    match a.tree.node(expr).text {
+        "VAR" => {
+            if a.tree.int(expr, "varlevelsup")? != 0 { return }
+            let var = beneath_join(a, query, expr)?
+            out.push(Present {
+                varno: a.tree.int(var, "varno")?,
+                attno: a.tree.int(var, "varattno")?,
+                nulling: a.tree.numbers(var, "varnullingrels")?,
+            })
+        }
+        "RELABELTYPE" => needed_for_value(a, query, a.tree.field(expr, "arg")?, mut out)?,
+        "FUNCEXPR" | "OPEXPR" => {
+            if function_of(a, expr)? is .Some(f) && f.strict {
+                for arg in a.tree.list(expr, "args")? { needed_for_value(a, query, arg, mut out)? }
+            }
+        }
+        _ => (),
+    }
+}
+
+priv fn present_columns(a: Analysis, query: u32) -> Vec<Present> fails { Refusal } {
+    let out: Vec<Present> = []
+    for c in conditions(a, query)? {
+        if c.always { needed_when_true(a, query, c.expr, mut out)? }
+    }
+    // The conditions of an UPDATE hold for the old row, RETURNING gives the new one.
+    if a.tree.int(query, "commandType")? == CMD_UPDATE {
+        let target = a.tree.int(query, "resultRelation")?
+        out.retain { p => p.varno != target }
+    }
+    out
+}
+
+/// Output column `column` of the innermost query is never null.
+pub fn output_not_null(a: Analysis, chain: Vec<u32>, column: i64) -> bool fails { Refusal } {
+    let query = current(chain)
+    let set_operation = a.tree.field(query, "setOperations")?
+    if !a.tree.is_null(set_operation) { return set_not_null(a, chain, set_operation, column)? }
+    let expr = a.tree.field(output_entry(a, query, column)?, "expr")?
+    // ROLLUP, CUBE and GROUPING SETS put null in place of any grouped expression, constants too.
+    if a.tree.list(query, "groupingSets")?.len() > 0 {
+        return a.tree.is_record(expr, "GROUPINGFUNC") || aggregate_trust(a, expr)? is .Count
+    }
+    not_null(a, chain, expr)?
+}
+
+priv fn set_not_null(a: Analysis, chain: Vec<u32>, node: u32, column: i64) -> bool fails { Refusal } {
+    if a.tree.is_record(node, "RANGETBLREF") { return output_not_null(a, branch_query(a, chain, node)?, column)? }
+    set_not_null(a, chain, a.tree.field(node, "larg")?, column)? && set_not_null(a, chain, a.tree.field(node, "rarg")?, column)?
+}
+
+priv fn aggregate_trust(a: Analysis, expr: u32) -> Trust fails { Refusal } {
+    if a.tree.is_record(expr, "AGGREF") { a.catalog.trust(a.tree.oid(expr, "aggfnoid")?) } else { .Nothing }
+}
+
+priv fn all_not_null(a: Analysis, chain: Vec<u32>, exprs: Vec<u32>) -> bool fails { Refusal } {
+    for e in exprs {
+        if !(not_null(a, chain, e)?) { return false }
+    }
+    true
+}
+
+priv fn any_not_null(a: Analysis, chain: Vec<u32>, exprs: Vec<u32>) -> bool fails { Refusal } {
+    for e in exprs {
+        if not_null(a, chain, e)? { return true }
+    }
+    false
+}
+
+priv fn not_null(a: Analysis, chain: Vec<u32>, expr: u32) -> bool fails { Refusal } {
+    let t: view NodeTree = a.tree
+    match t.node(expr).text {
+        "VAR" => column_not_null(a, chain, expr, 0)?,
+        "CONST" => !(t.flag(expr, "constisnull")?),
+        "PARAM" => param_not_null(a, expr)?,
+        "NULLTEST" | "BOOLEANTEST" | "DISTINCTEXPR" | "GROUPINGFUNC" | "ARRAYEXPR" => true,
+        "RELABELTYPE" | "COERCEVIAIO" | "ARRAYCOERCEEXPR" | "COLLATEEXPR" => not_null(a, chain, t.field(expr, "arg")?)?,
+        "BOOLEXPR" => all_not_null(a, chain, t.list(expr, "args")?)?,
+        "COALESCEEXPR" | "MINMAXEXPR" => any_not_null(a, chain, t.list(expr, "args")?)?,
+        "CASEEXPR" => {
+            let results = [t.field(arm, "result")? for arm in t.list(expr, "args")?]
+            // CASE without ELSE has a default that is null.
+            results.push(t.field(expr, "defresult")?)
+            all_not_null(a, chain, results)?
+        }
+        "FUNCEXPR" | "OPEXPR" => {
+            let total = function_of(a, expr)? is .Some(f) && f.trust is .Total
+            total && all_not_null(a, chain, t.list(expr, "args")?)?
+        }
+        // EXISTS and ARRAY(...) always answer; a scalar subquery is null without a row.
+        "SUBLINK" => {
+            let kind = t.int(expr, "subLinkType")?
+            kind == SUBLINK_EXISTS || kind == SUBLINK_ARRAY
+        }
+        "SQLVALUEFUNCTION" => {
+            let kind = a.catalog.types.get_view(t.oid(expr, "type")?)
+            kind is .Some(ty) && (ty.name.starts_with("time") || ty.name == "date")
+        }
+        "AGGREF" => aggregate_trust(a, expr)? is .Count || aggregate_not_null(a, chain, expr)?,
+        "WINDOWFUNC" => a.catalog.trust(t.oid(expr, "winfnoid")?) is .Count | .Ranking,
+        "" => false,
+        "SCALARARRAYOPEXPR" | "NULLIFEXPR" | "SUBSCRIPTINGREF" | "FIELDSELECT" | "ROWCOMPAREEXPR" => false,
+        other => fail Refusal { what: "the expression $other", at: expr_at(a, expr) },
+    }
+}
+
+priv fn param_not_null(a: Analysis, expr: u32) -> bool fails { Refusal } {
+    let n = given_param(a, expr)?
+    n >= 1 && n <= a.params.len() && a.params[n - 1].not_null
+}
+
+/// An aggregate over a group has at least one row, so it is null only when its input can be.
+/// Without GROUP BY there may be no row at all, and a FILTER can drop every row of a group.
+priv fn aggregate_not_null(a: Analysis, chain: Vec<u32>, expr: u32) -> bool fails { Refusal } {
+    let t: view NodeTree = a.tree
+    if t.int(expr, "agglevelsup")? != 0 || !t.is_null(t.field(expr, "aggfilter")?) { return false }
+    if t.list(current(chain), "groupClause")?.len() == 0 { return false }
+    if !(aggregate_trust(a, expr)? is .Aggregate) { return false }
+    all_not_null(a, chain, [t.field(arg, "expr")? for arg in t.list(expr, "args")?])?
+}
+
+/// `merging` is the FULL JOIN whose blanks do not count, or 0.
+priv fn column_not_null(a: Analysis, from: Vec<u32>, reference: u32, merging: u64) -> bool fails { Refusal } {
+    let t: view NodeTree = a.tree
+    let chain = outward(from, t.int(reference, "varlevelsup")?)?
+    let query = current(chain)
+    if t.list(query, "groupingSets")?.len() > 0 { return false }
+    // The levels are gone with `outward`, so a column of an outer query reads as a plain one here.
+    let var = if from.len() == chain.len() { beneath_join(a, query, reference)? } else { reference }
+    let varno = t.int(var, "varno")?
+    let attno = t.int(var, "varattno")?
+    if attno < 1 { return false }
+    let entry = entry_of(a, query, varno)?
+    // A rule can replace the statement, and then RETURNING gives what the rule returns.
+    if varno == t.int(query, "resultRelation")? && target_of(a, query)? is .Some(target) && target.has_rules { return false }
+    let origin = origin_of(a, entry)?
+    let nulling = [join for join in t.numbers(var, "varnullingrels")? if join != merging]
+    if origin is .Join {
+        // Only a column merged by a FULL JOIN is left here. Either side can be missing, so both
+        // must be not null, and no outer join may stand around it.
+        let merged = t.list(entry, "joinaliasvars")?
+        return nulling.len() == 0 && attno.to_u64() <= merged.len() && merged_not_null(a, chain, merged[attno.to_u64() - 1], varno.to_u64())?
+    }
+    let present = present_columns(a, query)?
+    for join in nulling {
+        if !present.any({ p => p.varno == varno && p.nulling.contains(join) }) { return false }
+    }
+    if present.any({ p => p.varno == varno && p.attno == attno }) { return true }
+    match origin {
+        .Table => a.catalog.column(t.oid(entry, "relid")?, attno) is .Some(c) && c.not_null,
+        .Subquery | .Cte => output_not_null(a, derived_query(a, chain, entry, origin)?, attno)?,
+        .Values => {
+            for row in t.list(entry, "values_lists")? {
+                if !(not_null(a, chain, t.elements(row)[attno.to_u64() - 1])?) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// USING gives the value of the side that is there, so each side counts as if it is.
+priv fn merged_not_null(a: Analysis, chain: Vec<u32>, merged: u32, join: u64) -> bool fails { Refusal } {
+    if !a.tree.is_record(merged, "COALESCEEXPR") { return false }
+    for side in a.tree.list(merged, "args")? {
+        if !a.tree.is_record(side, "VAR") || !(column_not_null(a, chain, side, join)?) { return false }
+    }
+    true
+}

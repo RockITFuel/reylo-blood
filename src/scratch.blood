@@ -1,0 +1,179 @@
+/// The scratch database: made for one check, dropped at its end. A check that is killed leaves it
+/// behind; README.md says how to find it.
+namespace reylo_blood
+
+const SCHEMA: str = "public"
+const FUNCTION: str = "reylo_blood_query"
+
+/// The analysis relies on `varnullingrels`, which Postgres 16 added, and on the node labels of 16.
+const SERVER_MAJOR: i64 = 16
+
+/// A migration file, or one statement of it that starts at `line`.
+pub struct Migration {
+    pub file: str,
+    pub line: u64 = 1,
+    pub text: str,
+}
+
+/// What Postgres and the analysis say about one query.
+pub struct QueryFacts {
+    pub columns: Vec<OutputColumn>,
+    pub param_types: Vec<u32>,
+    pub rows: Rows,
+    pub uses: Vec<Use>,
+    pub missing: Vec<str>,
+}
+
+pub struct OutputColumn {
+    pub name: str,
+    pub type_oid: u32,
+    pub not_null: bool,
+    pub brand: Brand,
+    /// Line in the `.sql` file.
+    pub line: u64,
+}
+
+/// A name nobody else has. `reylo_blood_` tells an administrator whose database it is.
+pub fn scratch_name() -> str needs { std.sys.Random } fails { Fault } {
+    let bytes = try { std.sys.Random.bytes(8)? } catch { e => fail Fault { message: "no random name for the scratch database: $e" } }
+    "reylo_blood_${std.text.to_hex(bytes)}"
+}
+
+/// Makes an empty database next to the one `admin` is connected to, which is only used to connect.
+pub fn create_scratch(mut admin: pg.Conn, name: str) needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    check_version(mut admin)?
+    // template0 is the empty one: template1 can hold tables of this machine.
+    run_script(mut admin, "creating the scratch database $name", "CREATE DATABASE $name TEMPLATE template0")?
+}
+
+pub fn drop_scratch(mut admin: pg.Conn, name: str) needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    run_script(mut admin, "dropping the scratch database $name, which is still there", "DROP DATABASE $name WITH (FORCE)")?
+}
+
+priv fn check_version(mut conn: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    let version = try { fetch(mut conn, "SHOW server_version_num")? } catch { e => fail pg_fault("asking the server version", e) }
+    if version_problem(version[0][0]) is .Some(message) { fail Fault { message } }
+}
+
+priv fn version_problem(server_version_num: str) -> Option<str> {
+    let major = (std.num.parse_i64(server_version_num) ?? 0) / 10000
+    if major == SERVER_MAJOR { return .None }
+    .Some("Postgres $SERVER_MAJOR is needed, this server is $major: the inference is only checked against $SERVER_MAJOR")
+}
+
+pub fn run_script(mut conn: pg.Conn, context: str, text: str) needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    try { let _ = conn.simple_query(text)? } catch { e => fail pg_fault(context, e) }
+}
+
+/// Runs the migrations in order, each file as one transaction. Every file is looked at before the
+/// first one runs.
+///
+/// Each statement goes to Postgres alone, through the protocol that takes no second one. So when
+/// `migration_guard.blood` and Postgres differ about where a statement ends, the file is refused and
+/// nothing runs that was not looked at.
+pub fn apply_migrations(mut conn: pg.Conn, migrations: Vec<Migration>) -> Vec<Diagnostic> needs { std.sys.Net, std.sys.Poll } {
+    let steps: Vec<Migration> = []
+    for m in migrations {
+        steps.push(Migration { file: m.file.clone(), text: "BEGIN" })
+        try { steps.append_move(migration_statements(m.file, m.text)?) } catch { problem => return [problem] }
+        steps.push(Migration { file: m.file.clone(), text: "COMMIT" })
+    }
+    try {
+        run_steps(mut conn, steps)?
+        []
+    } catch { problem => {
+        conn.simple_query("ROLLBACK") ?? []
+        [problem]
+    } }
+}
+
+priv fn run_steps(mut conn: pg.Conn, steps: Vec<Migration>) needs { std.sys.Net, std.sys.Poll } fails { Diagnostic } {
+    for s in steps {
+        try { run_one(mut conn, s.text)? } catch { e => fail server_problem(s.file, s.line, s.text, 0, "", e) }
+    }
+}
+
+/// The session as a program finds it. A DO block in a migration can leave a setting behind.
+pub fn reset_session(mut conn: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    run_script(mut conn, "resetting the session", "DISCARD ALL")?
+    run_script(mut conn, "resetting the session", "SET search_path = $SCHEMA")?
+}
+
+/// A Postgres error as a problem at the line it points at. `skipped` is the number of bytes this
+/// package put before the text of the file.
+priv fn server_problem(file: str, first_line: u64, text: str, skipped: u64, prefix: str, e: pg.Error) -> Diagnostic {
+    match e {
+        .Server(s) => {
+            let at = byte_of_char(text, if s.position == 0 { 1 } else { s.position.to_u64() })
+            let line = if at < skipped { first_line } else { first_line + line_at(text, at) - line_at(text, skipped) }
+            let hint = if s.hint.is_empty() { "" } else { " (${s.hint})" }
+            Diagnostic { file: file.clone(), line, message: "$prefix${s.message}$hint" }
+        }
+        other => Diagnostic { file: file.clone(), line: first_line, message: "$prefix$other" },
+    }
+}
+
+/// Runs one statement on its own through the extended protocol, which takes no second statement.
+priv fn run_one(mut conn: pg.Conn, text: str) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = conn.exec(text, [], 0, .None)?
+}
+
+/// Asks Postgres about one query. It is analysed, never executed, in a transaction of its own.
+pub fn describe(mut conn: pg.Conn, mut analysis: Analysis, q: Query) -> QueryFacts needs { std.sys.Net, std.sys.Poll } fails { Diagnostic, Fault } {
+    let outside = try { outside_call(q.sql)? } catch { Refusal { what, .. } => fail Diagnostic { file: q.file.clone(), line: q.sql_line, message: "${q.name}: $what" } }
+    if outside is .Some(found) {
+        fail Diagnostic { file: q.file.clone(), line: q.sql_line + line_at(q.sql, found.0) - 1, message: "${q.name}: not supported: ${found.1}, which reaches outside the database" }
+    }
+    run_script(mut conn, "starting a query", "BEGIN")?
+    defer { conn.simple_query("ROLLBACK; DEALLOCATE ALL") ?? []; () }
+    let prepare = "PREPARE $FUNCTION AS "
+    let prepared = "$prepare${q.sql}"
+    try { run_one(mut conn, prepared)? } catch { e => fail server_problem(q.file, q.sql_line, prepared, prepare.len(), "${q.name}: ", e) }
+    let described = try {
+        fetch(mut conn, """
+            SELECT coalesce(array_to_string(parameter_types::oid[], ' '), ''), coalesce(array_to_string(result_types::oid[], ' '), ''),
+              array_to_string(ARRAY(SELECT format_type(t, NULL) FROM unnest(parameter_types::oid[]) WITH ORDINALITY u(t, n) ORDER BY n), ', ')
+            FROM pg_prepared_statements WHERE name = '$FUNCTION'
+            """)?
+    } catch { e => fail pg_fault("describing ${q.name}", e) }
+    let param_types = [n.to_u32() for n in numbers(described[0][0])]
+    let result_types = [n.to_u32() for n in numbers(described[0][1])]
+    // Postgres keeps the analysed query of a BEGIN ATOMIC function; this is how it gets out.
+    let create = "CREATE FUNCTION $FUNCTION(${described[0][2]}) RETURNS void LANGUAGE sql BEGIN ATOMIC\n"
+    let created = "$create${q.sql}\n; END"
+    try { run_one(mut conn, created)? } catch { e => fail server_problem(q.file, q.sql_line, created, create.len(), "${q.name}: ", e) }
+    let stored = try { fetch(mut conn, "SELECT prosqlbody FROM pg_proc WHERE proname = '$FUNCTION' AND pronamespace = '$SCHEMA'::regnamespace")? } catch {
+        e => fail pg_fault("reading the query tree of ${q.name}", e)
+    }
+    if stored.len() != 1 { fail Fault { message: "${q.name}: Postgres did not keep the query in the schema $SCHEMA" } }
+    try {
+        analysis.tree = NodeTree.parse(stored[0][0])?
+        facts_of(analysis, param_types, result_types, q, created, create.len())?
+    } catch {
+        Refusal { what, at } => {
+            let line = if at < 0 { q.line } else { q.sql_line + line_at(created, at.to_u64()) - line_at(created, create.len()) }
+            fail Diagnostic { file: q.file.clone(), line, message: "${q.name}: not supported: $what" }
+        }
+    }
+}
+
+priv fn facts_of(a: Analysis, move param_types: Vec<u32>, result_types: Vec<u32>, q: Query, sent: str, skipped: u64) -> QueryFacts fails { Refusal } {
+    let query = a.tree.elements(a.tree.elements(a.tree.root)[0])[0]
+    let line_of = q.sql_line
+    let columns: Vec<OutputColumn> = []
+    let rows = rows_of_query(a, [query])?
+    let entries = outputs(a, query)?
+    if entries.len() != result_types.len() { fail Refusal { what: "a table with a rule that replaces this statement by another kind" } }
+    for entry in entries {
+        let column = a.tree.int(entry, "resno")?
+        let at = expr_at(a, a.tree.field(entry, "expr")?)
+        columns.push(OutputColumn {
+            name: a.tree.text(entry, "resname")?,
+            type_oid: result_types[columns.len()],
+            not_null: output_not_null(a, [query], column)?,
+            brand: settled_brand(a, [query], column)?,
+            line: if at < 0 { line_of } else { line_of + line_at(sent, at.to_u64()) - line_at(sent, skipped) },
+        })
+    }
+    QueryFacts { columns, param_types, rows, uses: uses_of(a)?, missing: missing_columns(a, query)? }
+}

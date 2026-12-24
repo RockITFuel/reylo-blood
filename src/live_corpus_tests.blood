@@ -1,0 +1,207 @@
+/// The inference against a real Postgres. Each case states the whole answer; then the query runs
+/// on rows chosen to break it, and a null or a row too many where none was allowed is a failure.
+namespace reylo_blood
+
+@tag("live")
+test "nullability: columns, joins and conditions" {
+    provide { std.sys.Host } {
+        assert_corpus("""
+            SELECT id, tenant_id, note FROM asset => :many id:AssetId tenant_id:TenantId note:Option<str>
+            SELECT a.id, i.id AS item, i.qty FROM asset a LEFT JOIN item i ON i.asset_id = a.id => :many id:AssetId item:Option<ItemId> qty:Option<i32>
+            SELECT a.name, i.qty FROM item i RIGHT JOIN asset a ON i.asset_id = a.id => :many name:str qty:Option<i32>
+            SELECT a.name, i.qty FROM asset a FULL JOIN item i ON i.asset_id = a.id => :many name:Option<str> qty:Option<i32>
+            SELECT a.name, i.qty FROM asset a LEFT JOIN item i ON i.asset_id = a.id WHERE i.qty > 0 => :many name:str qty:i32
+            SELECT i.id, i.note FROM asset a LEFT JOIN item i ON i.asset_id = a.id WHERE i.id IS NOT NULL => :many id:ItemId note:Option<str>
+            SELECT a.note FROM asset a LEFT JOIN item i ON i.asset_id = a.id AND a.note IS NOT NULL => :many note:Option<str>
+            SELECT a.note FROM asset a JOIN item i ON i.note = a.note => :many note:str
+            SELECT i.asset_id, b.name FROM asset a LEFT JOIN (item i JOIN asset b ON b.id = i.asset_id) ON i.asset_id = a.id => :many asset_id:Option<AssetId> name:Option<str>
+            SELECT i.asset_id FROM asset a LEFT JOIN (item i JOIN asset b ON b.id = i.asset_id) ON i.asset_id = a.id WHERE i.qty = 1 => :many asset_id:AssetId
+            SELECT a.name, i.qty FROM asset a FULL JOIN item i ON i.asset_id = a.id WHERE a.name = 'B' => :many name:str qty:Option<i32>
+            SELECT id FROM asset FULL JOIN item USING (id) => :many id:str
+            SELECT note FROM asset FULL JOIN item USING (note) => :many note:Option<str>
+            SELECT note FROM asset JOIN item USING (note) => :many note:str
+            SELECT note FROM asset WHERE note IS NOT NULL => :many note:str
+            SELECT note, n FROM asset WHERE lower(note) LIKE 'x%' => :many note:str n:Option<i32>
+            SELECT note FROM asset WHERE note = 'x' OR n = 1 => :many note:Option<str>
+            SELECT note FROM asset WHERE note IS DISTINCT FROM 'x' => :many note:Option<str>
+            SELECT note FROM asset WHERE note = ANY ('{x,y}'::text[]) => :many note:str
+            SELECT note FROM asset WHERE note <> ALL ('{}'::text[]) => :many note:Option<str>
+            SELECT note FROM asset WHERE coalesce(note, 'x') = 'x' => :many note:Option<str>
+            SELECT id, name FROM asset_view => :many id:Option<str> name:Option<str>
+            SELECT label FROM parent => :many label:Option<str>
+            UPDATE asset SET note = NULL WHERE note IS NOT NULL RETURNING note, name => :many note:Option<str> name:str
+            DELETE FROM odd WHERE span IS NOT NULL RETURNING region => :many region:str
+            """)
+    }
+}
+
+@tag("live")
+test "nullability: expressions, aggregates and derived tables" {
+    provide { std.sys.Host } {
+        assert_corpus("""
+            SELECT count(*) AS n, sum(qty) AS total, max(qty) AS top FROM item WHERE qty > 99 => :one n:i64 total:Option<i64> top:Option<i32>
+            SELECT asset_id, sum(qty) AS total, max(note) AS last FROM item GROUP BY asset_id => :many asset_id:Option<AssetId> total:i64 last:Option<str>
+            SELECT asset_id, sum(qty) FILTER (WHERE qty > 2) AS big, count(*) FILTER (WHERE qty > 2) AS n FROM item GROUP BY asset_id => :many asset_id:Option<AssetId> big:Option<i64> n:i64
+            SELECT sum(n) AS total FROM asset GROUP BY tenant_id HAVING sum(n) IS NOT NULL => :many total:Option<i64>
+            SELECT name, count(*) AS n FROM asset GROUP BY ROLLUP (name) => :many name:Option<str> n:i64
+            SELECT coalesce(note, 'none') AS note, count(*) AS n FROM asset GROUP BY CUBE (coalesce(note, 'none')) => :many note:Option<str> n:i64
+            SELECT coalesce(note, 'none') AS note, nullif(name, 'A') AS other FROM asset => :many note:str other:Option<str>
+            SELECT coalesce(note, code) AS a FROM asset => :many a:Option<str>
+            SELECT CASE WHEN n = 1 THEN 'x' END AS a, CASE WHEN n = 1 THEN 'x' ELSE name END AS b FROM asset => :many a:Option<str> b:str
+            SELECT (SELECT qty FROM item WHERE id = 'zz') AS a, EXISTS (SELECT 1 FROM item) AS b FROM tenant => :many a:Option<i32> b:bool
+            SELECT lower(name) || '!' AS a, qty + 1 AS b, name = note AS c FROM asset, item WHERE asset.id = 'a' => refused: column reference "note" is ambiguous
+            SELECT lower(name) || '!' AS a, n + 1 AS b, name = note AS c, note IS NULL AS d FROM asset => :many a:str b:Option<i32> c:Option<bool> d:bool
+            SELECT substring(name FROM 'z') AS a, extract(day FROM seen_at) AS b, to_char(seen_at, 'YYYY') AS c FROM asset, item => :many a:Option<str> b:Option<Numeric> c:Option<str>
+            SELECT row_number() OVER (ORDER BY id) AS r, lag(qty) OVER (ORDER BY id) AS p FROM item => :many r:i64 p:Option<i32>
+            SELECT generate_series(1, 3) AS a, unnest('{x}'::text[]) AS b => :many a:Option<i32> b:Option<str>
+            SELECT s.id, s.note FROM (SELECT id, note FROM asset WHERE note IS NOT NULL) s => :many id:AssetId note:str
+            WITH s AS (SELECT id, max(name) AS top FROM asset GROUP BY id) SELECT s.top, i.qty FROM s LEFT JOIN item i ON i.asset_id = s.id => :many top:str qty:Option<i32>
+            SELECT name AS v FROM asset UNION ALL SELECT note FROM asset => :many v:Option<str>
+            SELECT name AS v FROM asset UNION SELECT id FROM item => :many v:str
+            SELECT id FROM asset UNION SELECT asset_id FROM item WHERE asset_id IS NOT NULL => :many id:AssetId
+            SELECT a.id, x.top FROM asset a CROSS JOIN LATERAL (SELECT max(qty) AS top FROM item WHERE asset_id = a.id) x => :many id:AssetId top:Option<i32>
+            SELECT a.id, x.one FROM asset a LEFT JOIN LATERAL (SELECT 1 AS one WHERE a.n = 1) x ON true => :many id:AssetId one:Option<i32>
+            SELECT a.id, x.name FROM asset a JOIN LATERAL (SELECT a.name) x ON true => :many id:AssetId name:str
+            SELECT id FROM tenant FULL JOIN asset USING (id) FULL JOIN item USING (id) => :many id:str
+            SELECT v.a, v.b FROM (VALUES (1, NULL), (2, 'x')) v(a, b) => :many a:i32 b:Option<str>
+            SELECT min(id) AS first, now() AS at, current_date AS today FROM asset => :one first:Option<AssetId> at:Timestamptz today:Date
+            SELECT coalesce(asset_id, id) AS mixed FROM item => :many mixed:str
+            """)
+    }
+}
+
+@tag("live")
+test "cardinality: unique keys, limits and joins" {
+    provide { std.sys.Host } {
+        assert_corpus("""
+            SELECT name FROM asset WHERE id = 'a' => :optional name:str
+            SELECT name FROM asset WHERE 'a' = id AND n = 1 => :optional name:str
+            SELECT id FROM asset WHERE tenant_id = 't' => :many id:AssetId
+            SELECT id FROM asset WHERE tenant_id = 't' AND name = 'A' => :optional id:AssetId
+            SELECT name FROM asset WHERE id = 'a' OR n IS NULL => :many name:str
+            SELECT name FROM asset WHERE id = ANY ('{a,b}'::text[]) => :many name:str
+            SELECT name FROM asset WHERE code = 'c1' => :many name:str
+            SELECT name FROM asset WHERE id = lower('A') => :optional name:str
+            SELECT name FROM asset WHERE id = left(random()::text, 1) => :many name:str
+            SELECT name FROM asset WHERE id = 'a' COLLATE "C" => :many name:str
+            SELECT label FROM parent WHERE id = 'p' => :many label:Option<str>
+            SELECT qty FROM item WHERE asset_id = 'a' => :many qty:i32
+            SELECT qty FROM item WHERE asset_id = 'a' AND closed_at IS NULL => :optional qty:i32
+            SELECT qty FROM item WHERE asset_id = 'a' AND closed_at IS NOT NULL => :many qty:i32
+            SELECT id FROM item WHERE asset_id = 'a' AND qty = 1 AND state <> 'on_hold' AND note = 'x' => :optional id:ItemId
+            SELECT id FROM item WHERE asset_id = 'a' AND qty = 1 AND state <> 'on_hold' => :many id:ItemId
+            SELECT id FROM item WHERE asset_id = 'a' AND qty = 1 AND state <> 'open' AND note = 'x' => :many id:ItemId
+            SELECT name FROM asset LIMIT 1 => :optional name:str
+            SELECT name FROM asset LIMIT 2 => :many name:str
+            SELECT tenant_id FROM asset ORDER BY tenant_id FETCH FIRST 1 ROW WITH TIES => :many tenant_id:TenantId
+            SELECT count(*) AS n FROM asset LIMIT 0 => :optional n:i64
+            SELECT count(*) AS n FROM asset OFFSET 1 => :optional n:i64
+            SELECT count(*) AS n FROM asset LIMIT 1 => :one n:i64
+            SELECT count(*) AS n FROM asset HAVING count(*) > 99 => :optional n:i64
+            SELECT count(*) AS n, generate_series(1, 2) AS g FROM asset => :many n:i64 g:Option<i32>
+            SELECT count(*) AS n FROM asset GROUP BY tenant_id => :many n:i64
+            SELECT count(*) AS n FROM asset GROUP BY GROUPING SETS ((), ()) => :many n:i64
+            SELECT i.qty, a.name FROM item i JOIN asset a ON a.id = i.asset_id WHERE i.id = 'a' => :optional qty:i32 name:str
+            SELECT a.name, i.qty FROM asset a JOIN item i ON i.asset_id = a.id WHERE a.id = 'a' => :many name:str qty:i32
+            SELECT i.qty, a.name FROM item i LEFT JOIN asset a ON a.id = i.asset_id WHERE i.id = 'i4' => :optional qty:i32 name:Option<str>
+            SELECT a.name, i.qty FROM asset a LEFT JOIN item i ON a.id = 'a' AND i.id = 'a' => :many name:str qty:Option<i32>
+            SELECT a.name, i.qty FROM (SELECT * FROM asset WHERE id = 'b') a FULL JOIN (SELECT * FROM item WHERE id = 'a') i ON a.id = i.id => :many name:Option<str> qty:Option<i32>
+            SELECT s.n FROM (SELECT count(*) AS n FROM item) s, asset a WHERE a.id = 'a' => :optional n:i64
+            SELECT 1 AS one => :one one:i32
+            SELECT 1 AS one WHERE false => :optional one:i32
+            SELECT name FROM asset WHERE id = 'a' UNION ALL SELECT name FROM asset WHERE id = 'b' => :many name:str
+            """)
+    }
+}
+
+@tag("live")
+test "cardinality: statements that write" {
+    provide { std.sys.Host } {
+        assert_corpus("""
+            INSERT INTO tenant VALUES ('v') RETURNING id => :one id:TenantId
+            INSERT INTO tenant VALUES ('v'), ('w') RETURNING id => :many id:TenantId
+            INSERT INTO tenant VALUES ('t') ON CONFLICT DO NOTHING RETURNING id => :optional id:TenantId
+            INSERT INTO tenant VALUES ('t') ON CONFLICT (id) DO UPDATE SET id = excluded.id RETURNING id => :one id:TenantId
+            INSERT INTO tenant VALUES ('t') ON CONFLICT (id) DO UPDATE SET id = 'z' WHERE tenant.id = 'q' RETURNING id => :optional id:TenantId
+            INSERT INTO tenant SELECT 'v' WHERE false RETURNING id => :optional id:TenantId
+            INSERT INTO tenant SELECT id || '2' FROM tenant RETURNING id => :many id:TenantId
+            INSERT INTO guarded VALUES ('g', 1) RETURNING qty => :optional qty:i32
+            INSERT INTO tenant VALUES ('v') => :exec
+            UPDATE asset SET n = 2 WHERE id = 'a' RETURNING n, name => :optional n:Option<i32> name:str
+            UPDATE asset SET n = 2 RETURNING id => :many id:AssetId
+            DELETE FROM item WHERE id = 'i4' RETURNING qty => :optional qty:i32
+            WITH made AS (INSERT INTO tenant VALUES ('v') RETURNING id) SELECT id FROM made => :optional id:TenantId
+            """)
+    }
+}
+
+@tag("live")
+test "what is not supported is refused by name" {
+    provide { std.sys.Host } {
+        assert_corpus("""
+            SELECT nope FROM asset => refused: column "nope" does not exist (Perhaps you meant to reference the column "asset.note".)
+            SELECT asset.nam FROM asset => refused: column asset.nam does not exist (Perhaps you meant to reference the column "asset.name".)
+            SELECT id FROM nowhere => refused: relation "nowhere" does not exist
+            SELECT id FROM item WHERE qty = 'x'::text => refused: operator does not exist: integer = text (No operator matches the given name and argument types. You might need to add explicit type casts.)
+            SELECT id FROM item WHERE state = 'gone' => refused: invalid input value for enum state: "gone"
+            SELECT id FROM asset; DELETE FROM asset => refused: cannot insert multiple commands into a prepared statement
+            CREATE TABLE x (a int) => refused: syntax error at or near "CREATE"
+            SELECT $$1 IS NULL AS v => refused: could not determine data type of parameter $$1
+            SELECT span FROM odd => refused: the Postgres type `interval`
+            SELECT box FROM odd => refused: the Postgres type `point`
+            SELECT amount FROM priced => refused: the Postgres type `positive`
+            SELECT ARRAY[1, 2] AS v => refused: the Postgres type `integer[]`
+            SELECT ROW (1, 2) AS v => refused: not supported: the expression ROWEXPR
+            SELECT xmlelement(name a) AS v => refused: not supported: the expression XMLEXPR
+            SELECT json_object('a': 1) AS v => refused: not supported: the expression JSONCONSTRUCTOREXPR
+            WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r => refused: not supported: WITH RECURSIVE r
+            MERGE INTO tenant t USING tenant s ON s.id = t.id WHEN MATCHED THEN DO NOTHING => refused: not supported: MERGE
+            SELECT x.a FROM XMLTABLE('/r' PASSING ('<r/>'::xml) COLUMNS a text) x => refused: not supported: XMLTABLE or JSON_TABLE in FROM
+            """)
+    }
+}
+
+@tag("live")
+test "cases where the obvious answer is wrong" {
+    provide { std.sys.Host } {
+        assert_corpus("""
+            SELECT a.id, sum(i.qty) AS total, count(i.id) AS n FROM asset a LEFT JOIN item i ON i.asset_id = a.id GROUP BY a.id => :many id:AssetId total:Option<i64> n:i64
+            SELECT s.n FROM (SELECT name AS n FROM asset GROUP BY ROLLUP (name)) s => :many n:Option<str>
+            SELECT s.n FROM (SELECT name AS n FROM asset GROUP BY ROLLUP (name)) s WHERE s.n IS NOT NULL => :many n:str
+            WITH u AS (UPDATE asset SET note = NULL WHERE note IS NOT NULL RETURNING note) SELECT note FROM u => :many note:Option<str>
+            UPDATE asset a SET note = i.note FROM item i WHERE i.asset_id = a.id AND i.note IS NOT NULL RETURNING a.note, i.note AS other => :many note:Option<str> other:str
+            SELECT n FROM asset WHERE n IN (SELECT qty FROM item) => :many n:Option<i32>
+            SELECT note FROM asset WHERE NOT (note IS NULL) => :many note:Option<str>
+            SELECT note FROM asset WHERE (note, n) IS NOT NULL => :many note:Option<str>
+            SELECT note FROM asset WHERE (note = 'x') IS NOT TRUE => :many note:Option<str>
+            SELECT max(qty) OVER () AS top, count(DISTINCT qty) AS n FROM item GROUP BY qty => :many top:Option<i32> n:i64
+            SELECT note FROM asset WHERE concat(note, 'x') = 'x' => :many note:Option<str>
+            SELECT name FROM cased WHERE name = 'a' => :many name:str
+            SELECT label FROM ONLY parent WHERE id = 'p' => :many label:Option<str>
+            SELECT label FROM slot WHERE id = 's' => :many label:str
+            SELECT label FROM slot WHERE id = 's' AND day = '2026-12-24' => :optional label:str
+            SELECT i.qty FROM asset a LEFT JOIN item i ON i.id = a.id AND a.n = 7 WHERE a.id = 'a' => :optional qty:Option<i32>
+            SELECT i.qty FROM asset a RIGHT JOIN item i ON a.id = i.asset_id AND i.id = 'a' => :many qty:i32
+            SELECT region FROM odd WHERE lower(region) = 'r' => :many region:str
+            SELECT v.a FROM (VALUES (1)) v(a) => :many a:i32
+            SELECT name FROM asset WHERE id = (SELECT 'a') => :many name:str
+            SELECT n FROM asset WHERE n NOT IN (7, 8) => :many n:Option<i32>
+            SELECT name FROM asset LIMIT NULL => :many name:str
+            SELECT name FROM asset LIMIT (SELECT 2) => :many name:str
+            SELECT name FROM asset LIMIT 1::bigint => :optional name:str
+            SELECT name FROM asset LIMIT 257 => :many name:str
+            WITH one AS (SELECT * FROM asset ORDER BY id LIMIT 1) SELECT one.name, i.qty FROM one JOIN item i ON i.asset_id = one.id => :many name:str qty:i32
+            WITH one AS (SELECT * FROM item ORDER BY id LIMIT 1) SELECT a.name FROM one JOIN asset a ON a.id = one.asset_id => :many name:str
+            SELECT 'open'::state AS s, NULL AS nothing => :one s:State nothing:Option<str>
+            SELECT DISTINCT ON (tenant_id) id, note FROM asset ORDER BY tenant_id, id => :many id:AssetId note:Option<str>
+            SELECT id FROM asset WHERE id = 'a' FOR UPDATE SKIP LOCKED => :optional id:AssetId
+            SELECT id FROM asset INTERSECT SELECT asset_id FROM item => :many id:Option<AssetId>
+            INSERT INTO asset (id, tenant_id, name) SELECT id || '9', tenant_id, name || '9' FROM asset WHERE note IS NOT NULL RETURNING note, name => :many note:Option<str> name:str
+            INSERT INTO item (id) VALUES ('q') RETURNING id => :one id:ItemId missing:item.qty
+            SELECT x.v FROM asset a, LATERAL (SELECT a.note AS v UNION ALL SELECT 'k') x => :many v:Option<str>
+            SELECT x.v FROM asset a, LATERAL (SELECT a.note AS v) x WHERE a.note IS NOT NULL => :many v:str
+            SELECT g FROM generate_series(1, 2) g => :many g:Option<i32>
+            SELECT EXISTS (SELECT 1 FROM item WHERE asset_id = a.id) AS has, a.id FROM asset a WHERE a.id = 'a' => :optional has:bool id:AssetId
+            """)
+    }
+}

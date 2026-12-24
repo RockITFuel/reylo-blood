@@ -1,0 +1,90 @@
+/// Whether an expression has one and the same value for every row of a query. A key that equals such
+/// a value picks at most one row; a key that equals a value that moves can pick several.
+namespace reylo_blood
+
+/// A constant, a parameter, a column of an outer query, a column of a FROM item in `fixed`, or a
+/// function of those that cannot change halfway the statement.
+priv fn is_fixed(a: Analysis, query: u32, expr: u32, fixed: Vec<i64>) -> bool fails { Refusal } {
+    let t: view NodeTree = a.tree
+    match t.node(expr).text {
+        "CONST" => true,
+        "PARAM" => given_param(a, expr)? > 0,
+        "RELABELTYPE" => is_fixed(a, query, t.field(expr, "arg")?, fixed)?,
+        "VAR" => t.int(expr, "varlevelsup")? > 0 || is_fixed_column(a, query, expr, fixed)?,
+        "FUNCEXPR" | "OPEXPR" => {
+            let steady = function_of(a, expr)? is .Some(f) && f.fixed
+            if !steady { return false }
+            for arg in t.list(expr, "args")? {
+                if !(is_fixed(a, query, arg, fixed)?) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// An outer join gives two values for the one row of an item: its own, and null where nothing
+/// matched. `concat` and the like turn that null into a second key.
+priv fn is_fixed_column(a: Analysis, query: u32, column: u32, fixed: Vec<i64>) -> bool fails { Refusal } {
+    let var = beneath_join(a, query, column)?
+    fixed.contains(a.tree.int(var, "varno")?) && a.tree.numbers(var, "varnullingrels")?.len() == 0
+}
+
+/// Nodes that add nothing of their own to a value: it is fixed when everything below them is.
+const PURE_NODES: [str; 21] = [
+    "ALIAS", "RTEPERMISSIONINFO", "FROMEXPR", "JOINEXPR", "RANGETBLREF", "TARGETENTRY", "SORTGROUPCLAUSE",
+    "SUBLINK", "CONST", "PARAM", "RELABELTYPE", "COLLATEEXPR", "BOOLEXPR", "NULLTEST", "BOOLEANTEST",
+    "COALESCEEXPR", "MINMAXEXPR", "CASEEXPR", "CASEWHEN", "CASETESTEXPR", "ARRAYEXPR",
+]
+
+/// Clauses that keep some of several rows. Which ones can differ from run to run: LIMIT without a
+/// full ORDER BY, and GROUP BY, DISTINCT and UNION for values that are equal but not the same, as
+/// `1.0` and `1.00`.
+const CHOOSING_CLAUSES: [str; 5] = ["limitCount", "limitOffset", "groupClause", "distinctClause", "setOperations"]
+
+/// The subquery `node` gives the same row each time Postgres runs it for another row of `query`.
+/// Only what is looked at here counts: a node, a function or a FROM item without a rule is taken to
+/// change. Of the FROM items next to it (LATERAL) it may read only those in `fixed`. `depth` is the
+/// number of queries between `node` and `query`.
+priv fn repeats(a: Analysis, query: u32, node: u32, depth: i64, fixed: Vec<i64>) -> bool fails { Refusal } {
+    let t: view NodeTree = a.tree
+    let inside = if t.is_record(node, "QUERY") { depth + 1 } else { depth }
+    if t.node(node).shape is .Record {
+        let steady = match t.node(node).text {
+            "VAR" => t.int(node, "varlevelsup")? != depth || is_fixed_column(a, query, node, fixed)?,
+            "FUNCEXPR" | "OPEXPR" | "DISTINCTEXPR" | "NULLIFEXPR" | "SCALARARRAYOPEXPR" => function_of(a, node)? is .Some(f) && f.fixed,
+            "AGGREF" => is_steady_aggregate(a, node)?,
+            "QUERY" => keeps_every_row(a, node)?,
+            "RANGETBLENTRY" => is_steady_source(a, node)?,
+            tag => is_among(PURE_NODES, tag),
+        }
+        if !steady { return false }
+    }
+    for item in t.node(node).items {
+        if !(repeats(a, query, item, inside, fixed)?) { return false }
+    }
+    true
+}
+
+priv fn keeps_every_row(a: Analysis, query: u32) -> bool fails { Refusal } {
+    for clause in CHOOSING_CLAUSES {
+        if !a.tree.is_null(a.tree.field(query, clause)?) { return false }
+    }
+    a.tree.int(query, "commandType")? == CMD_SELECT
+}
+
+/// A collation of the user can call two texts equal, and then `min` gives either.
+priv fn is_steady_aggregate(a: Analysis, aggregate: u32) -> bool fails { Refusal } {
+    let order_free = a.catalog.functions.get_view(a.tree.oid(aggregate, "aggfnoid")?) is .Some(f) && f.fixed
+    order_free && a.tree.int(aggregate, "inputcollid")? < USER_OID_START
+}
+
+/// A FROM item whose rows are all looked at. What a view or a WITH name stands for is somewhere
+/// else, and a function, a foreign table or a policy can give other rows each time.
+priv fn is_steady_source(a: Analysis, entry: u32) -> bool fails { Refusal } {
+    match origin_of(a, entry)? {
+        .Table => a.catalog.relations.get_view(a.tree.oid(entry, "relid")?) is .Some(table) && table.is_plain,
+        .Subquery | .Join | .Values | .NoTable => true,
+        .Function | .Cte => false,
+    }
+}

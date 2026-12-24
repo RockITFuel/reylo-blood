@@ -1,0 +1,39 @@
+/// `sql.pg` decodes every type of the type map, so the map is what the driver does and not only what
+/// this package says. The example does the same for its own queries.
+namespace reylo_blood
+
+@derive(sql.Row)
+priv struct EveryType {
+    a: i16,
+    b: f32,
+    c: Vec<u8>,
+    d: Date,
+    e: Uuid,
+    f: Numeric,
+    g: Timestamptz,
+    h: Jsonb,
+    i: TextArray,
+    r#region: str,
+}
+
+const EVERY_TYPE: str = """
+    SELECT 1::int2 AS a, 1.5::real AS b, '\\x01'::bytea AS c, date '2026-12-24' AS d,
+      '00000000-0000-0000-0000-000000000001'::uuid AS e, 1.10::numeric AS f, '2026-12-24 10:00:00+00'::timestamptz AS g,
+      '{"k": 1}'::jsonb AS h, '{x,NULL}'::text[] AS i, 'north' AS region
+    """
+
+@tag("live")
+test "every type of the map decodes" {
+    provide { std.sys.Host } {
+        assert_live(try with_database({ mut _conn, url =>
+            let config = try { pg.Config.from_url(url)? } catch { e => fail pg_fault("url", e) }
+            config.sslmode = .Disable
+            let row = try {
+                provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(config)) } { sql.query_one<EveryType>(EVERY_TYPE, [])? }
+            } catch { e => fail Fault { message: "sql: $e" } }
+            differs("types", ["${row.a} ${row.b} ${row.c.len()} ${row.d.value.to_text()} ${row.e.value.to_text()} ${row.f.value.to_text()} ${row.i.items} ${row.r#region}"], [
+                "1 1.5 1 2026-12-24 00000000-0000-0000-0000-000000000001 1.10 [Option.Some { value: x }, Option.None] north",
+            ])
+        }))
+    }
+}

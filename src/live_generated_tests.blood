@@ -1,0 +1,180 @@
+/// Generated queries: null tests, casts, comparisons with true and false, and ANY, put inside each
+/// other over joins, and after those over views, WITH queries, GROUPING SETS in a subquery and
+/// LATERAL. The inference answers each one and the rows of Postgres may not contradict it.
+/// The seed is fixed, so a failure comes back.
+namespace reylo_blood
+
+const GENERATED_QUERIES: u64 = 1500
+const DERIVED_QUERIES: u64 = 1500
+
+/// Without these plans Postgres joins by a nested loop and runs the inner side again for each row,
+/// which is when a subquery that moves gives a second key.
+const DERIVED_SOURCES: str = """
+    CREATE VIEW asset_notes AS SELECT id, note, n FROM asset;
+    CREATE VIEW moving AS SELECT chr(97 + floor(random() * 3)::int) AS k;
+    SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_material = off;
+    SET enable_indexscan = off; SET enable_bitmapscan = off; SET enable_indexonlyscan = off;
+    ANALYZE asset;
+    """
+
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+/// SplitMix64.
+@overflow(wrap)
+priv fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.state += 0x9E3779B97F4A7C15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    (z ^ (z >> 31)) % n
+}
+
+priv fn Dice.pick(mut d: Dice, from: [str]) -> str { from[d.below(from.len)].clone() }
+
+/// The columns a condition can use, by type.
+priv struct Scope {
+    texts: Vec<str>,
+    numbers: Vec<str>,
+}
+
+priv fn text_value(mut d: Dice, s: Scope, depth: u64) -> str {
+    match d.below(if depth == 0 { 4 } else { 7 }) {
+        0 => d.pick(["'a'", "'x'", "'b'", "NULL::text"]),
+        4 => "lower(${text_value(mut d, s, depth - 1)})",
+        5 => "concat(${text_value(mut d, s, depth - 1)}, 'b')",
+        6 => "(${condition(mut d, s, depth - 1)})::text",
+        _ => d.pick(s.texts),
+    }
+}
+
+priv fn number_value(mut d: Dice, s: Scope, depth: u64) -> str {
+    match d.below(if depth == 0 { 4 } else { 7 }) {
+        0 => d.pick(["0", "1", "2", "NULL::int"]),
+        4 => "(${number_value(mut d, s, depth - 1)} + 1)",
+        5 => "length(${text_value(mut d, s, depth - 1)})",
+        6 => "(${condition(mut d, s, depth - 1)})::int",
+        _ => d.pick(s.numbers),
+    }
+}
+
+priv fn condition(mut d: Dice, s: Scope, depth: u64) -> str {
+    let sign = d.pick(["=", "<>", "=", ">="])
+    if depth == 0 {
+        return match d.below(4) {
+            0 => "${d.pick(s.texts)} IS NOT NULL",
+            1 => "${d.pick(s.numbers)} IS NULL",
+            2 => "${d.pick(s.texts)} $sign ${text_value(mut d, s, 0)}",
+            _ => "${d.pick(s.numbers)} $sign ${number_value(mut d, s, 0)}",
+        }
+    }
+    let below = depth - 1
+    match d.below(13) {
+        0 => "(${text_value(mut d, s, below)}) IS ${d.pick(["NULL", "NOT NULL"])}",
+        1 => "(${condition(mut d, s, below)}) IS ${d.pick(["NULL", "NOT NULL"])}",
+        2 | 3 => "(${condition(mut d, s, below)}) ${d.pick(["=", "<>", ">="])} ${d.pick(["true", "false"])}",
+        4 => "(${condition(mut d, s, below)})::int $sign ${d.pick(["0", "1"])}",
+        5 => "(${condition(mut d, s, below)})::text LIKE ${d.pick(["'%'", "'t%'", "'f%'"])}",
+        6 => "${text_value(mut d, s, below)} = ANY (${d.pick(["'{}'", "'{a,x}'", "'{NULL}'"])}::text[])",
+        7 => "${text_value(mut d, s, below)} <> ALL (${d.pick(["'{}'", "'{a}'"])}::text[])",
+        8 => "(${condition(mut d, s, below)}) = ANY (${d.pick(["'{t,f}'", "'{f}'", "'{}'"])}::bool[])",
+        9 => "(${condition(mut d, s, below)}) IS ${d.pick(["TRUE", "NOT TRUE", "FALSE", "NOT FALSE", "UNKNOWN"])}",
+        10 => "(${condition(mut d, s, below)}) ${d.pick(["AND", "OR"])} (${condition(mut d, s, below)})",
+        11 => "NOT (${condition(mut d, s, below)})",
+        _ => "${text_value(mut d, s, below)} $sign ${text_value(mut d, s, below)}",
+    }
+}
+
+priv fn scope_of(texts: [str], numbers: [str]) -> Scope { Scope { texts: [t.clone() for t in texts], numbers: [n.clone() for n in numbers] } }
+
+/// One query. Half of them compare a key, so that "at most one row" is at stake.
+priv fn generated_query(mut d: Dice) -> str {
+    let joined = scope_of(["a.note", "a.id", "i.id", "i.note", "i.asset_id"], ["a.n", "i.qty"])
+    let assets = scope_of(["a.note", "a.id"], ["a.n"])
+    let items = scope_of(["i.id", "i.note", "i.asset_id"], ["i.qty"])
+    let lots = scope_of(["l.note", "l.id"], ["l.qty"])
+    let deep = 1 + d.below(3)
+    match d.below(8) {
+        0 => "SELECT l.id, l.note, ${condition(mut d, lots, 1)} AS e FROM lot l WHERE l.qty = 2 AND ${condition(mut d, lots, deep)}",
+        1 => "SELECT i.id, i.note FROM item i WHERE i.asset_id = 'a' AND i.qty = 1 AND i.state <> 'on_hold' AND ${condition(mut d, items, deep)}",
+        2 => "SELECT a.id, i.qty FROM asset a LEFT JOIN item i ON i.id = 'a' AND ${condition(mut d, joined, 1)} WHERE a.id = ${text_value(mut d, joined, 1)}",
+        3 => "SELECT a.note, i.id AS item, i.note AS other FROM asset a FULL JOIN item i ON i.asset_id = a.id WHERE ${condition(mut d, joined, deep)}",
+        4 => "SELECT a.note, x.qty, x.e FROM asset a LEFT JOIN LATERAL (SELECT i.qty, ${condition(mut d, joined, 1)} AS e FROM item i WHERE ${condition(mut d, joined, 1)}) x ON a.id = 'a' WHERE ${condition(mut d, assets, deep)}",
+        5 => "SELECT a.id, a.note, i.qty, l.note AS lot FROM asset a ${d.pick(["LEFT", "RIGHT", "INNER"])} JOIN item i ON ${condition(mut d, joined, 1)} LEFT JOIN lot l ON l.id = i.note WHERE ${condition(mut d, joined, deep)}",
+        _ => "SELECT a.id, a.note, a.n, i.qty, i.note AS other, ${condition(mut d, joined, 1)} AS e FROM asset a ${d.pick(["LEFT", "RIGHT"])} JOIN item i ON i.asset_id = a.id WHERE ${condition(mut d, joined, deep)}",
+    }
+}
+
+/// A subquery that gives at most one row, with a key `k`. Some give the same key each time and some do
+/// not. `c` is a WITH query around it that reads a setting.
+priv fn key_source(mut d: Dice) -> str {
+    let items = scope_of(["i.id", "i.note", "i.asset_id"], ["i.qty"])
+    let filter = condition(mut d, items, d.below(2))
+    match d.below(13) {
+        0 => "SELECT k FROM moving LIMIT 1",
+        1 => "SELECT ${d.pick(["min", "max"])}(k) AS k FROM moving",
+        2 => "SELECT k FROM c LIMIT 1",
+        3 => "SELECT ${d.pick(["min", "max"])}(k) AS k FROM c",
+        4 => "SELECT current_setting('a.k', true) AS k",
+        5 => "SELECT i.asset_id AS k FROM item i WHERE $filter LIMIT 1",
+        6 => "SELECT i.asset_id AS k FROM item i WHERE i.id = 'a' AND $filter",
+        7 => "SELECT max(i.asset_id) AS k FROM item i WHERE $filter GROUP BY GROUPING SETS (())",
+        8 => "SELECT min(v.id) AS k FROM asset_notes v",
+        9 => "SELECT lower(max(x.k)) AS k FROM (SELECT i.asset_id AS k FROM item i WHERE $filter) x",
+        10 => "SELECT min(x.k) AS k FROM (SELECT i.asset_id AS k FROM item i UNION ALL SELECT k FROM ${d.pick(["moving", "c"])}) x",
+        _ => "SELECT ${d.pick(["min", "max"])}(i.asset_id) AS k FROM item i WHERE $filter",
+    }
+}
+
+/// One query over a derived table. `set_config` gives `c` the id of every row of `a` in turn. The two
+/// conditions on `length` always hold, but Postgres takes them for rare and so reads `a` first.
+priv fn derived_query_text(mut d: Dice) -> str {
+    let joined = scope_of(["a.note", "a.id", "i.id", "i.note", "i.asset_id"], ["a.n", "i.qty"])
+    let assets = scope_of(["a.note", "a.id"], ["a.n"])
+    let derived = scope_of(["s.id", "s.note"], ["s.n"])
+    let both = scope_of(["s.id", "s.note", "v.note", "v.id"], ["s.n", "v.n"])
+    let sets = d.pick(["(a.id, a.note, a.n), (a.note), ()", "(a.id, a.note, a.n)", "(a.id, a.note), (a.id, a.n)"])
+    let side = d.pick(["LEFT", "RIGHT", "INNER", "FULL"])
+    match d.below(7) {
+        0 | 1 => "WITH c AS (SELECT current_setting('a.k', true) AS k) SELECT a.id, a.note, s.k FROM asset a JOIN (${key_source(mut d)}) s ON a.id = s.k WHERE length(a.id) * 0 = 0 AND length(a.id) * 1 = length(a.id) AND set_config('a.k', a.id, true) IS NOT NULL",
+        2 => "WITH c AS (SELECT current_setting('a.k', true) AS k) SELECT a.id, a.note, s.k FROM asset a ${d.pick(["LEFT", "INNER"])} JOIN LATERAL (${key_source(mut d)}) s ON ${condition(mut d, assets, 1)} WHERE a.id = ${d.pick(["'a'", "s.k", "lower(s.k)"])}",
+        3 => "SELECT s.id, s.note, s.n, s.q FROM (SELECT a.id, a.note, a.n, count(*) AS q FROM asset a LEFT JOIN item i ON i.asset_id = a.id WHERE ${condition(mut d, joined, 1)} GROUP BY GROUPING SETS ($sets)) s WHERE ${condition(mut d, derived, 1 + d.below(2))}",
+        4 => "WITH s AS (SELECT a.id, i.note, a.n FROM asset a $side JOIN item i ON ${if side == "FULL" { "i.asset_id = a.id" } else { condition(mut d, joined, 1) }} WHERE ${condition(mut d, joined, 1)}) SELECT s.id, s.note, s.n, v.note AS other FROM s ${d.pick(["LEFT", "RIGHT", "INNER"])} JOIN asset_notes v ON v.id = s.id WHERE ${condition(mut d, both, 1 + d.below(2))}",
+        5 => "SELECT a.id, a.note, x.note AS other, x.q FROM asset a ${d.pick(["LEFT", "INNER"])} JOIN LATERAL (SELECT i.note, count(*) AS q FROM item i WHERE i.asset_id = a.id AND ${condition(mut d, joined, 1)} GROUP BY ${d.pick(["i.note", "ROLLUP (i.note)"])}) x ON true WHERE ${d.pick(["a.id = 'a'", "x.note IS NOT NULL", "x.q > 0"])}",
+        _ => "SELECT s.id, s.note, s.n FROM asset_notes s JOIN asset a ON a.id = s.id WHERE a.id = 'a' AND ${condition(mut d, derived, 1 + d.below(2))}",
+    }
+}
+
+/// How many of `count` generated queries got an answer that claims something. A wrong or a missing
+/// answer goes to `failures`.
+priv fn check_generated(mut conn: pg.Conn, mut a: Analysis, mut d: Dice, derived: bool, count: u64, mut failures: Vec<str>) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    let proofs: u64 = 0
+    for _ in 0..count {
+        let text = if derived { derived_query_text(mut d) } else { generated_query(mut d) }
+        let got = answer(mut conn, mut a, text)?
+        if got.starts_with(":optional") || got.contains("note:str") || got.contains("qty:i32") { proofs += 1 }
+        let wrong = if got.starts_with("refused") { "refused" } else { contradiction(mut conn, text, [], got)? }
+        if !wrong.is_empty() { failures.push("$text\n  answered $got, but running it gives $wrong") }
+    }
+    // Without claims there is nothing to contradict.
+    if proofs < count / 5 { failures.push("only $proofs of $count answers claim something") }
+    proofs
+}
+
+@tag("live")
+test "generated conditions never contradict the rows" {
+    provide { std.sys.Host } {
+        assert_live(try with_database({ mut conn, _ =>
+            let a = open_corpus(mut conn, "")?
+            let d = Dice { state: 20261224 }
+            let failures: Vec<str> = []
+            let plain = check_generated(mut conn, mut a, mut d, false, GENERATED_QUERIES, mut failures)?
+            run_script(mut conn, "derived tables", DERIVED_SOURCES)?
+            a.catalog = Catalog.load(mut conn)?
+            let derived = check_generated(mut conn, mut a, mut d, true, DERIVED_QUERIES, mut failures)?
+            std.sys.Stdio.eprintln("$plain of $GENERATED_QUERIES and $derived of $DERIVED_QUERIES answers claim something, ${failures.len()} wrong")
+            failures.truncate(12)
+            failures
+        }))
+    }
+}

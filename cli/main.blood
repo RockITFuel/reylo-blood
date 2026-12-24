@@ -1,0 +1,63 @@
+/// The `reylo_blood` command: check `.sql` queries against migrations and Blood structs.
+namespace reylo_cli
+
+const USAGE: str = """
+    reylo_blood --migrations DIR --queries DIR --sources DIR [--sources DIR]
+                [--database-url URL] [--socket PATH]
+
+    The URL can also come from REYLO_BLOOD_DATABASE_URL. The check makes a database
+    reylo_blood_<random> next to the one in the URL and drops it. Folders are read
+    with the folders below them. Exit status: 0 all queries fit, 1 a mismatch, 2 the
+    check could not run.
+
+    """
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        let options = parse_options(std.os.args())?
+        let report = reylo_blood.check_folders(options)?
+        for p in report.problems { say("${p.file}:${p.line}: ${p.message}\n")? }
+        say("${report.migrations} migrations, ${report.queries} queries, ${report.problems.len()} problems\n")?
+        if report.problems.len() == 0 { 0 } else { 1 }
+    } catch {
+        reylo_blood.Fault { message } => {
+            std.sys.Stdio.eprintln("reylo_blood: $message")
+            2
+        }
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { reylo_blood.Fault } {
+    try { std.sys.Stdio.write_out(text)? } catch { e => fail reylo_blood.Fault { message: "cannot write: $e" } }
+}
+
+/// Takes `--name value` and `--name=value`. A message never holds a value: it can be a URL with a
+/// password.
+priv fn parse_options(args: Vec<str>) -> reylo_blood.Options needs { std.sys.Env } fails { reylo_blood.Fault } {
+    let o = reylo_blood.Options { url: std.sys.Env.var("REYLO_BLOOD_DATABASE_URL") ?? "" }
+    let i: u64 = 0
+    while i < args.len() {
+        if !args[i].starts_with("--") { fail reylo_blood.Fault { message: "argument ${i + 1} is not an option\n\n$USAGE" } }
+        let split = args[i].find("=") ?? args[i].len()
+        let name: str = args[i][0..split].clone()
+        let value = ""
+        if split < args[i].len() {
+            value = args[i][split + 1..].clone()
+        } else {
+            i += 1
+            value = args.get_cloned(i) ?? ""
+        }
+        if value.is_empty() { fail reylo_blood.Fault { message: "$name needs a value\n\n$USAGE" } }
+        match name {
+            "--database-url" => { o.url = value },
+            "--socket" => { o.socket = value },
+            "--migrations" => { o.migrations = value },
+            "--queries" => { o.queries = value },
+            "--sources" => o.sources.push(value),
+            _ => fail reylo_blood.Fault { message: "unknown option $name\n\n$USAGE" },
+        }
+        i += 1
+    }
+    if o.url.is_empty() || o.migrations.is_empty() || o.queries.is_empty() || o.sources.len() == 0 { fail reylo_blood.Fault { message: "an option is missing\n\n$USAGE" } }
+    o
+}

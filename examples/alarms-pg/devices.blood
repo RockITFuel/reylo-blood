@@ -1,0 +1,30 @@
+/// What the queries in `queries/devices.sql` take and give.
+namespace alarms
+
+pub struct SiteParams {
+    pub site_id: SiteId,
+}
+
+pub struct DeviceParams {
+    pub device_id: DeviceId,
+}
+
+@derive(sql.Row)
+pub struct DeviceRow {
+    pub id: DeviceId,
+    pub site_id: SiteId,
+    pub label: str,
+    pub state: DeviceState,
+    pub battery_percent: Option<f64>,
+    pub settings: Option<reylo_blood.Jsonb>,
+    pub installed_on: Option<reylo_blood.Date>,
+}
+
+@derive(sql.Row)
+pub struct DeviceAlarmRow {
+    pub id: DeviceId,
+    pub label: str,
+    pub alarm_id: Option<AlarmId>,
+    pub alarm_state: Option<AlarmState>,
+    pub repeats: i32,
+}

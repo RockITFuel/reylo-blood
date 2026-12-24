@@ -1,0 +1,52 @@
+/// A database of its own for one live test.
+namespace reylo_blood
+
+priv fn live_url() -> str needs { std.sys.Env } {
+    let user = std.sys.Env.var("USER") ?? "postgres"
+    std.sys.Env.var("REYLO_BLOOD_TEST_URL") ?? "postgres://$user@localhost:5432/postgres"
+}
+
+/// The same server and user, another database.
+priv fn url_of(database: str) -> str needs { std.sys.Env } {
+    let parts = live_url().split("/")
+    parts.truncate(parts.len() - 1)
+    parts.push(database.clone())
+    std.text.join(parts, "/")
+}
+
+/// Fails with the problems a live test found, or with the reason it could not run. A `?` in the
+/// test itself would only print `error unknown`.
+///
+/// Without a server the test fails with SKIPPED. `blood test` hides the output of a test that
+/// passes and has no skip status at run time, so a skip that passes would look like a check that
+/// ran. Leave the live tests out on purpose with `blood test --skip-tag live`.
+priv fn assert_live(outcome: Result<Vec<str>, Fault>) needs { std.sys.Stdio, std.test.Asserts } {
+    let problems = match outcome {
+        .Ok(found) => std.text.join(found, "\n"),
+        .Err(e) => e.message.clone(),
+    }
+    if !problems.is_empty() { std.sys.Stdio.eprintln(problems) }
+    std.test.assert_eq_str("live", problems, "")
+}
+
+/// Runs `body` in a scratch database of its own and gives back the problems it found.
+/// The body never asserts: a failed `assert` skips `defer` in v0.0.22, so the database would stay
+/// behind.
+priv fn with_database(body: (mut pg.Conn, str) -> Vec<str> fails E) -> Vec<str> needs { std.sys.Host } fails { Fault, E } {
+    let admin = try { connect_local(live_url(), "", "")? } catch {
+        Fault { message } => fail Fault { message: "SKIPPED, nothing was checked: $message. Set REYLO_BLOOD_TEST_URL, or pass --skip-tag live" }
+    }
+    defer admin.close()
+    let name = scratch_name()?
+    create_scratch(mut admin, name)?
+    defer { drop_scratch(mut admin, name) ?? () }
+    let own = connect_local(live_url(), "", name)?
+    defer own.close()
+    body(mut own, url_of(name))?
+}
+
+/// One problem when two answers differ, none when they are the same.
+priv fn differs(what: str, found: Vec<str>, expected: Vec<str>) -> Vec<str> {
+    if found == expected { return [] }
+    ["$what\n  found    ${std.text.join(found, "\n           ")}\n  expected ${std.text.join(expected, "\n           ")}"]
+}

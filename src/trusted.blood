@@ -1,0 +1,117 @@
+/// The built-in functions and operators the proofs lean on, each by name and exact argument types.
+/// `lower(text)` always answers; `lower(anyrange)` is null for a range without a lower bound. So a
+/// name alone proves nothing, and whatever is not listed here "can be null" or "can differ per row".
+namespace reylo_blood
+
+@derive(Copy, Eq)
+pub enum Trust {
+    Nothing,
+    /// Never null when no argument is null. An error is fine: then there is no row.
+    Total,
+    /// `count`: never null.
+    Count,
+    /// A window function that gives every row a number.
+    Ranking,
+    /// Null only when every value it is given is null.
+    Aggregate,
+}
+
+/// Left out because they can answer null: `extract` and `to_char` (infinity), `substring` (no
+/// match), `lower` and `upper` of ranges, every cast from `jsonb` (a JSON null, depending on the
+/// version).
+const TOTAL: str = """
+    now() clock_timestamp() statement_timestamp() transaction_timestamp() gen_random_uuid()
+    lower(text) upper(text) length(text) length(bpchar) length(bytea) char_length(text) char_length(bpchar)
+    octet_length(text) octet_length(bpchar) octet_length(bytea) md5(text) left(text,int4) right(text,int4)
+    btrim(text) btrim(text,text) ltrim(text) ltrim(text,text) rtrim(text) rtrim(text,text)
+    replace(text,text,text) split_part(text,text,int4) concat("any") textcat(text,text)
+    textlike(text,text) textnlike(text,text) texticlike(text,text) texticnlike(text,text)
+    abs(int2) abs(int4) abs(int8) abs(float4) abs(float8) abs(numeric)
+    round(float8) round(numeric) round(numeric,int4) floor(float8) floor(numeric)
+    ceil(float8) ceil(numeric) ceiling(float8) ceiling(numeric)
+    int2(int4) int2(int8) int2(float4) int2(float8) int2(numeric)
+    int4(int2) int4(int8) int4(float4) int4(float8) int4(numeric) int4(bool)
+    int8(int2) int8(int4) int8(float4) int8(float8) int8(numeric)
+    float4(int2) float4(int4) float4(int8) float4(float8) float4(numeric)
+    float8(int2) float8(int4) float8(int8) float8(float4) float8(numeric)
+    numeric(int2) numeric(int4) numeric(int8) numeric(float4) numeric(float8) numeric(numeric,int4)
+    bool(int4) text(bool) text(bpchar) text(name) varchar(varchar,int4,bool) bpchar(bpchar,int4,bool)
+    date(timestamptz) date(timestamp) timestamptz(date) timestamptz(timestamp) timestamptz(timestamptz,int4)
+    date_trunc(text,timestamptz) date_trunc(text,timestamptz,text) date_trunc(text,timestamp)
+    timestamptz_pl_interval(timestamptz,interval) timestamptz_mi_interval(timestamptz,interval)
+    timestamptz_mi(timestamptz,timestamptz) date_pli(date,int4) date_mii(date,int4) date_mi(date,date)
+    """
+
+const COUNTS: str = "count() count(\"any\")"
+
+const RANKINGS: str = "row_number() rank() dense_rank() percent_rank() cume_dist()"
+
+const AGGREGATES: str = """
+    sum(int2) sum(int4) sum(int8) sum(float4) sum(float8) sum(numeric) sum(interval)
+    avg(int2) avg(int4) avg(int8) avg(float4) avg(float8) avg(numeric) avg(interval)
+    min(int2) min(int4) min(int8) min(float4) min(float8) min(numeric) min(text) min(bpchar) min(anyenum)
+    min(date) min(time) min(timestamp) min(timestamptz) min(interval)
+    max(int2) max(int4) max(int8) max(float4) max(float8) max(numeric) max(text) max(bpchar) max(anyenum)
+    max(date) max(time) max(timestamp) max(timestamptz) max(interval)
+    bool_and(bool) bool_or(bool) array_agg(anynonarray) string_agg(text,text)
+    """
+
+/// Operand types whose `= <> < <= > >=` always answer true or false, also for infinity, NaN and an
+/// array with nulls in it.
+const COMPARED_TYPES: str = """
+    int2 int4 int8 float4 float8 numeric text bpchar name bool date time timestamp timestamptz interval
+    uuid bytea oid anyenum anyarray
+    """
+
+/// Operand types whose `+ - * / %` give a value or an error.
+const NUMBER_TYPES: str = "int2 int4 int8 float4 float8 numeric"
+
+/// STABLE functions that cannot change halfway a statement. Other STABLE functions can read a
+/// setting, and `set_config` changes a setting between two rows of one query.
+const FIXED_IN_STATEMENT: str = "now() statement_timestamp() transaction_timestamp()"
+
+/// Aggregates that give the same for the same rows in any order. Not `string_agg` (order), not sums
+/// of floats (rounding), not `min(numeric)` (`1.0` or `1.00`).
+const ORDER_FREE: str = """
+    count() count("any") sum(int2) sum(int4) sum(int8) bool_and(bool) bool_or(bool)
+    min(int2) min(int4) min(int8) min(text) min(anyenum) min(date) min(timestamp) min(timestamptz)
+    max(int2) max(int4) max(int8) max(text) max(anyenum) max(date) max(timestamp) max(timestamptz)
+    """
+
+priv fn words_of(list: str) -> Vec<str> { [w.clone() for w in list.replace("\n", " ").split(" ") if !w.is_empty()] }
+
+/// `('pg_catalog.lower(text)'::regprocedure)`: a name this server does not have is an error.
+priv fn signatures(list: str) -> str { std.text.join(["('pg_catalog.$w'::regprocedure)" for w in words_of(list)], ",") }
+
+priv fn type_names(list: str) -> str { std.text.join(["'$w'::regtype" for w in words_of(list)], ",") }
+
+/// One row per function: oid, name, strict, the same answer for a whole statement, trust, built in.
+priv fn functions_query() -> str {
+    """
+    WITH trusted (oid, trust) AS (
+      SELECT f, 'total' FROM (VALUES ${signatures(TOTAL)}) v(f)
+      UNION SELECT f, 'count' FROM (VALUES ${signatures(COUNTS)}) v(f)
+      UNION SELECT f, 'ranking' FROM (VALUES ${signatures(RANKINGS)}) v(f)
+      UNION SELECT f, 'aggregate' FROM (VALUES ${signatures(AGGREGATES)}) v(f)
+      UNION SELECT oprcode::oid::regprocedure, 'total' FROM pg_operator
+        WHERE oid < $USER_OIDS AND oprnamespace = 'pg_catalog'::regnamespace AND (
+          (oprname IN ('=', '<>', '<', '<=', '>', '>=') AND oprleft IN (${type_names(COMPARED_TYPES)}) AND oprright IN (${type_names(COMPARED_TYPES)}))
+          OR (oprname IN ('+', '-', '*', '/', '%') AND oprleft IN (${type_names(NUMBER_TYPES)}) AND oprright IN (${type_names(NUMBER_TYPES)})))
+    )
+    SELECT p.oid, p.proname, p.proisstrict,
+      p.oid < $USER_OIDS AND ((p.prokind = 'f' AND p.provolatile = 'i')
+        OR p.oid IN (SELECT f FROM (VALUES ${signatures(FIXED_IN_STATEMENT)},${signatures(ORDER_FREE)}) v(f))),
+      coalesce(t.trust, ''), p.oid < $USER_OIDS
+    FROM pg_proc p LEFT JOIN trusted t ON t.oid = p.oid
+    """
+}
+
+priv fn trust_of(word: str) -> Trust {
+    match word {
+        "total" => .Total,
+        "count" => .Count,
+        "ranking" => .Ranking,
+        "aggregate" => .Aggregate,
+        _ => .Nothing,
+    }
+}

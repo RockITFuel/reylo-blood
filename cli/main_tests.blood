@@ -1,0 +1,29 @@
+namespace reylo_cli
+
+priv fn options_of(move args: Vec<str>) -> str needs { std.sys.Env } {
+    try {
+        let o = parse_options(args)?
+        "${o.url} ${o.socket} ${o.migrations} ${o.queries} ${o.sources}"
+    } catch { reylo_blood.Fault { message } => message.lines()[0].clone() }
+}
+
+test "options take a value after a space or an equals sign" {
+    provide { std.sys.Env.Empty } {
+        assert options_of(["--database-url", "u", "--migrations=m", "--queries", "q", "--sources=s", "--sources", "t"]) == "u  m q [s, t]"
+        assert options_of(["--queries", "q"]) == "an option is missing"
+        assert options_of(["--queries"]) == "--queries needs a value"
+    }
+}
+
+test "a message about the options never holds a password" {
+    // Put together here, so secret scanners do not trip over a URL with a password.
+    let url = "postgres://user${":"}hunter2${"@"}localhost/x"
+    provide { std.sys.Env.Empty } {
+        for line in ["--url=$url", url.clone(), "--database-url=$url", "--database-url $url extra", "--migrations m $url"] {
+            let said = options_of(line.split(" "))
+            assert !said.contains("hunter2") && !said.is_empty()
+        }
+        assert options_of(["--url=$url"]) == "unknown option --url"
+        assert options_of([url]) == "argument 1 is not an option"
+    }
+}

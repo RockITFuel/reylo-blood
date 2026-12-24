@@ -1,0 +1,374 @@
+/// Where a statement compares or stores ids. Every place gives what a parameter must be, or a clash:
+/// two different id types, or an id next to a value of which the id type is not known. A parameter
+/// next to plain text is a place too: the same parameter cannot be an id elsewhere.
+namespace reylo_blood
+
+pub enum Use {
+    Param {
+        number: u64,
+        /// An array of such values, as in `id = ANY ($1)`.
+        list: bool,
+        wanted: Brand,
+        column: str,
+        /// The value is stored in this column, which is NOT NULL.
+        stored_not_null: bool,
+    },
+    Clash { column: str, wanted: str, found: str },
+}
+
+/// What a value is held to.
+priv struct Demand {
+    wanted: Brand,
+    column: str,
+    stored_not_null: bool,
+    /// A stored value may be made on the spot (`gen_random_uuid()::text`, `$1 || '-copy'`): that is
+    /// how an id starts. A comparison with a value like that is a clash.
+    may_be_made: bool,
+}
+
+/// Every comparison and every stored value in the statement, at any depth.
+pub fn uses_of(a: Analysis) -> Vec<Use> fails { Refusal } {
+    let out: Vec<Use> = []
+    visit(a, [], a.tree.root, mut out)?
+    out
+}
+
+priv fn visit(a: Analysis, chain: Vec<u32>, node: u32, mut out: Vec<Use>) fails { Refusal } {
+    let t: view NodeTree = a.tree
+    let here = if t.is_record(node, "QUERY") { inward(chain, node) } else { chain.clone() }
+    if t.node(node).shape is .Record {
+        match t.node(node).text {
+            "QUERY" => {
+                stored_values(a, here, node, mut out)?
+                merged_outputs(a, here, mut out)?
+            }
+            "OPEXPR" | "DISTINCTEXPR" | "NULLIFEXPR" => comparison(a, here, node, mut out)?,
+            "SCALARARRAYOPEXPR" => list_comparison(a, here, node, mut out)?,
+            "ROWCOMPAREEXPR" => {
+                let (left, right) = (t.list(node, "largs")?, t.list(node, "rargs")?)
+                for i in 0..left.len() { compared(a, here, left[i], right[i], mut out)? }
+            }
+            "SUBLINK" => sublink_comparison(a, here, node, t.field(node, "testexpr")?, mut out)?,
+            "COALESCEEXPR" => merged(a, parts_of(here, t.list(node, "args")?), "COALESCE", mut out)?,
+            "MINMAXEXPR" => merged(a, parts_of(here, t.list(node, "args")?), "GREATEST or LEAST", mut out)?,
+            "ARRAYEXPR" => merged(a, parts_of(here, array_values(a, node)?), "an ARRAY", mut out)?,
+            "CASEEXPR" => case_uses(a, here, node, mut out)?,
+            _ => (),
+        }
+    }
+    for item in t.node(node).items { visit(a, here, item, mut out)? }
+}
+
+/// `LIKE` and the other operators read an id as text, so only the six comparisons count.
+priv fn comparison(a: Analysis, chain: Vec<u32>, node: u32, mut out: Vec<Use>) fails { Refusal } {
+    let sides = a.tree.list(node, "args")?
+    if sides.len() != 2 || !a.catalog.comparisons.contains(a.tree.oid(node, "opno")?) { return }
+    // The other side of these two is in the CASE or the SUBLINK around it, which handles them.
+    if a.tree.is_record(beneath_casts(a, sides[0])?, "CASETESTEXPR") || is_sublink_column(a, sides[1])? { return }
+    compared(a, chain, sides[0], sides[1], mut out)?
+}
+
+priv fn is_sublink_column(a: Analysis, expr: u32) -> bool fails { Refusal } {
+    let bare = beneath_casts(a, expr)?
+    a.tree.is_record(bare, "PARAM") && a.tree.int(bare, "paramkind")? == PARAM_SUBLINK
+}
+
+priv fn compared(a: Analysis, chain: Vec<u32>, left: u32, right: u32, mut out: Vec<Use>) fails { Refusal } {
+    if demand_of(a, chain, left)? is .Some(d) {
+        expect(a, chain, right, d, mut out)?
+    } else if demand_of(a, chain, right)? is .Some(other) {
+        expect(a, chain, left, other, mut out)?
+    } else {
+        if plain_demand(a, chain, left)? is .Some(plain) { expect(a, chain, right, plain, mut out)? }
+        if plain_demand(a, chain, right)? is .Some(plain) { expect(a, chain, left, plain, mut out)? }
+    }
+}
+
+/// What a value with an id type asks of the value it is compared with.
+priv fn demand_of(a: Analysis, chain: Vec<u32>, expr: u32) -> Option<Demand> fails { Refusal } {
+    let brand = brand_of(a, chain, expr)?
+    if !(brand is .Id(_)) { return .None }
+    .Some(Demand { wanted: brand, column: value_label(a, chain, expr)?, stored_not_null: false, may_be_made: false })
+}
+
+/// What a value without an id type asks: it only reaches parameters, which are then plain text.
+priv fn plain_demand(a: Analysis, chain: Vec<u32>, expr: u32) -> Option<Demand> fails { Refusal } {
+    if !(brand_of(a, chain, expr)? is .Plain) || !reads_values(a, expr) { return .None }
+    .Some(Demand { wanted: .Plain, column: value_label(a, chain, expr)?, stored_not_null: false, may_be_made: true })
+}
+
+/// `x = ANY (list)`, `x IN ($1, $2)` and `x <> ALL (list)`.
+priv fn list_comparison(a: Analysis, chain: Vec<u32>, node: u32, mut out: Vec<Use>) fails { Refusal } {
+    if !a.catalog.comparisons.contains(a.tree.oid(node, "opno")?) { return }
+    let sides = a.tree.list(node, "args")?
+    let list = beneath_casts(a, sides[1])?
+    if a.tree.is_record(list, "ARRAYEXPR") {
+        for element in a.tree.list(list, "elements")? { compared(a, chain, sides[0], element, mut out)? }
+        return
+    }
+    let is_subquery = a.tree.is_record(list, "SUBLINK") && a.tree.int(list, "subLinkType")? == SUBLINK_ARRAY
+    if is_subquery {
+        let source = first_output(a, chain, list)?
+        held_to_output(a, chain, sides[0], source, mut out)?
+        return
+    }
+    let demand = demand_of(a, chain, sides[0])?
+    let held = if demand.is_some() { demand } else { plain_demand(a, chain, sides[0])? }
+    let .Some(wanted) = held else { return }
+    let number = given_param(a, list)?
+    if number > 0 {
+        out.push(Use.Param { number, list: true, wanted: wanted.wanted.clone(), column: wanted.column.clone(), stored_not_null: false })
+    } else if wanted.wanted is .Id(_) && !a.tree.is_record(list, "CONST") {
+        out.push(clash(wanted, "a list of which the id type is not known"))
+    }
+}
+
+/// A value next to a column of a subquery. The side with the id type holds the other one.
+priv fn held_to_output(a: Analysis, chain: Vec<u32>, expr: u32, source: Output, mut out: Vec<Use>) fails { Refusal } {
+    if demand_of(a, chain, expr)? is .Some(d) { return expect_output(a, source, d, mut out)? }
+    let brand = output_brand_of(a, source)?
+    let is_id = brand is .Id(_)
+    if is_id || brand is .Plain { expect(a, chain, expr, Demand { wanted: brand, column: "a column of a subquery", stored_not_null: false, may_be_made: false }, mut out)? }
+    if !is_id && plain_demand(a, chain, expr)? is .Some(plain) { expect_output(a, source, plain, mut out)? }
+}
+
+/// `x IN (SELECT ...)`, `(x, y) = (SELECT ...)`: the test holds a PARAM for each column of the
+/// subquery, numbered from 1.
+priv fn sublink_comparison(a: Analysis, chain: Vec<u32>, sublink: u32, test_expr: u32, mut out: Vec<Use>) fails { Refusal } {
+    let t: view NodeTree = a.tree
+    if t.is_record(test_expr, "BOOLEXPR") {
+        for part in t.list(test_expr, "args")? { sublink_comparison(a, chain, sublink, part, mut out)? }
+    } else if t.is_record(test_expr, "OPEXPR") {
+        let sides = t.list(test_expr, "args")?
+        if a.catalog.comparisons.contains(t.oid(test_expr, "opno")?) { sublink_column(a, chain, sublink, sides[0], sides[1], mut out)? }
+    } else if t.is_record(test_expr, "ROWCOMPAREEXPR") {
+        let (left, right) = (t.list(test_expr, "largs")?, t.list(test_expr, "rargs")?)
+        for i in 0..left.len() { sublink_column(a, chain, sublink, left[i], right[i], mut out)? }
+    }
+}
+
+priv fn sublink_column(a: Analysis, chain: Vec<u32>, sublink: u32, value: u32, column: u32, mut out: Vec<Use>) fails { Refusal } {
+    let bare = beneath_casts(a, column)?
+    if !(is_sublink_column(a, bare)?) {
+        if demand_of(a, chain, value)? is .Some(d) { out.push(clash(d, "a changed column of a subquery, of which the id type is not known")) }
+        return
+    }
+    let source = Output { chain: inward(chain, a.tree.field(sublink, "subselect")?), column: a.tree.int(bare, "paramid")? }
+    held_to_output(a, chain, value, source, mut out)?
+}
+
+/// `CASE x WHEN y` compares x with y; CASE, COALESCE and GREATEST give one of several values.
+priv fn case_uses(a: Analysis, chain: Vec<u32>, node: u32, mut out: Vec<Use>) fails { Refusal } {
+    let t: view NodeTree = a.tree
+    let subject = t.field(node, "arg")?
+    let results: Vec<u32> = [t.field(node, "defresult")?]
+    for arm in t.list(node, "args")? {
+        results.push(t.field(arm, "result")?)
+        let test_expr = t.field(arm, "expr")?
+        if !t.is_null(subject) && t.is_record(test_expr, "OPEXPR") { compared(a, chain, subject, t.list(test_expr, "args")?[1], mut out)? }
+    }
+    merged(a, parts_of(chain, results), "CASE", mut out)?
+}
+
+/// One of the values that come together in one place, with the queries around it.
+priv struct Part {
+    chain: Vec<u32>,
+    expr: u32,
+}
+
+priv fn parts_of(chain: Vec<u32>, exprs: Vec<u32>) -> Vec<Part> { [Part { chain: chain.clone(), expr: e } for e in exprs] }
+
+/// Several values that become one: they have one id type, and the parameters among them have it too.
+/// An id next to plain text is fine: `coalesce(name, id)` makes a label, which is plain text.
+priv fn merged(a: Analysis, parts: Vec<Part>, place: str, mut out: Vec<Use>) fails { Refusal } {
+    let held: Option<Demand> = .None
+    for p in parts {
+        if held.is_none() { held = demand_of(a, p.chain, p.expr)? }
+    }
+    for p in parts {
+        if held.is_none() { held = plain_demand(a, p.chain, p.expr)? }
+    }
+    let .Some(d) = held else { return }
+    for p in parts {
+        match brand_of(a, p.chain, p.expr)? {
+            .Given(_) => expect(a, p.chain, p.expr, d, mut out)?,
+            .Id(found) => { if d.wanted is .Id(wanted) && wanted != found { out.push(clash(d, "${value_label(a, p.chain, p.expr)?}, which is $found, in $place")) } }
+            _ => (),
+        }
+    }
+}
+
+/// The values in an ARRAY, also those in an ARRAY inside it.
+priv fn array_values(a: Analysis, array: u32) -> Vec<u32> fails { Refusal } {
+    let out: Vec<u32> = []
+    for element in a.tree.list(array, "elements")? {
+        if a.tree.is_record(element, "ARRAYEXPR") { out.append_move(array_values(a, element)?) } else { out.push(element) }
+    }
+    out
+}
+
+/// The same for the branches of a UNION, INTERSECT or EXCEPT and the rows of VALUES.
+priv fn merged_outputs(a: Analysis, chain: Vec<u32>, mut out: Vec<Use>) fails { Refusal } {
+    let query = current(chain)
+    let set_operation = a.tree.field(query, "setOperations")?
+    if !a.tree.is_null(set_operation) {
+        let place = match a.tree.int(set_operation, "op")? {
+            1 => "a UNION",
+            2 => "an INTERSECT",
+            _ => "an EXCEPT",
+        }
+        for entry in outputs(a, query)? {
+            let parts: Vec<Part> = []
+            branch_parts(a, chain, set_operation, a.tree.int(entry, "resno")?, mut parts)?
+            merged(a, parts, place, mut out)?
+        }
+    }
+    for entry in a.tree.list(query, "rtable")? {
+        if a.tree.int(entry, "rtekind")? != RTE_VALUES { continue }
+        let rows = a.tree.list(entry, "values_lists")?
+        for i in 0..a.tree.elements(rows[0]).len() { merged(a, parts_of(chain, values_column(a, entry, i.to_i64() + 1)?), "VALUES", mut out)? }
+    }
+}
+
+/// What each branch below `node` gives for output column `column`.
+priv fn branch_parts(a: Analysis, chain: Vec<u32>, node: u32, column: i64, mut out: Vec<Part>) fails { Refusal } {
+    if !a.tree.is_record(node, "RANGETBLREF") {
+        branch_parts(a, chain, a.tree.field(node, "larg")?, column, mut out)?
+        branch_parts(a, chain, a.tree.field(node, "rarg")?, column, mut out)?
+        return
+    }
+    let inner = branch_query(a, chain, node)?
+    let query = current(inner)
+    let nested = a.tree.field(query, "setOperations")?
+    if !a.tree.is_null(nested) { return branch_parts(a, inner, nested, column, mut out)? }
+    out.push(Part { expr: a.tree.field(output_entry(a, query, column)?, "expr")?, chain: inner })
+}
+
+priv fn clash(d: Demand, found: str) -> Use {
+    let wanted = if d.wanted is .Id(name) { name.clone() } else { "" }
+    Use.Clash { column: d.column.clone(), wanted, found: found.clone() }
+}
+
+/// Follows a value to where it comes from and holds each parameter and column there to the demand.
+priv fn expect(a: Analysis, chain: Vec<u32>, expr: u32, d: Demand, mut out: Vec<Use>) fails { Refusal } {
+    let t: view NodeTree = a.tree
+    // One of several values: a null among them does not have to end up in the column.
+    let part = Demand { wanted: d.wanted.clone(), column: d.column.clone(), stored_not_null: false, may_be_made: d.may_be_made }
+    match t.node(expr).text {
+        "CONST" | "" | "SETTODEFAULT" => (),
+        "RELABELTYPE" | "COLLATEEXPR" | "COERCETODOMAIN" => expect(a, chain, t.field(expr, "arg")?, d, mut out)?,
+        "PARAM" => {
+            let number = given_param(a, expr)?
+            if number > 0 {
+                out.push(Use.Param { number, list: false, wanted: d.wanted.clone(), column: d.column.clone(), stored_not_null: d.stored_not_null })
+            } else if t.int(expr, "paramkind")? == PARAM_MULTIEXPR {
+                expect_output(a, multiexpr_source(a, chain, expr)?, d, mut out)?
+            } else {
+                expect_known(a, chain, expr, d, mut out)?
+            }
+        }
+        "SUBLINK" => {
+            if t.int(expr, "subLinkType")? == SUBLINK_VALUE { expect_output(a, first_output(a, chain, expr)?, d, mut out)? } else { expect_known(a, chain, expr, d, mut out)? }
+        }
+        "COALESCEEXPR" | "MINMAXEXPR" => { for arg in t.list(expr, "args")? { expect(a, chain, arg, part, mut out)? } }
+        "CASEEXPR" => {
+            for arm in t.list(expr, "args")? { expect(a, chain, t.field(arm, "result")?, part, mut out)? }
+            expect(a, chain, t.field(expr, "defresult")?, part, mut out)?
+        }
+        "NULLIFEXPR" => expect(a, chain, t.list(expr, "args")?[0], part, mut out)?,
+        "VAR" => expect_column(a, chain, expr, d, mut out)?,
+        _ => expect_known(a, chain, expr, d, mut out)?,
+    }
+}
+
+priv fn expect_column(a: Analysis, from: Vec<u32>, reference: u32, d: Demand, mut out: Vec<Use>) fails { Refusal } {
+    let t: view NodeTree = a.tree
+    let chain = outward(from, t.int(reference, "varlevelsup")?)?
+    let attno = t.int(reference, "varattno")?
+    let entry = entry_of(a, current(chain), t.int(reference, "varno")?)?
+    let origin = origin_of(a, entry)?
+    if attno >= 1 {
+        match origin {
+            .Subquery | .Cte => return expect_output(a, Output { chain: derived_query(a, chain, entry, origin)?, column: attno }, d, mut out)?,
+            .Join => return expect(a, chain, t.list(entry, "joinaliasvars")?[attno.to_u64() - 1], d, mut out)?,
+            .Values => {
+                for value in values_column(a, entry, attno)? { expect(a, chain, value, d, mut out)? }
+                return
+            }
+            _ => (),
+        }
+    }
+    expect_known(a, from, reference, d, mut out)?
+}
+
+priv fn expect_output(a: Analysis, o: Output, d: Demand, mut out: Vec<Use>) fails { Refusal } {
+    let query = current(o.chain)
+    let set_operation = a.tree.field(query, "setOperations")?
+    if a.tree.is_null(set_operation) { expect(a, o.chain, a.tree.field(output_entry(a, query, o.column)?, "expr")?, d, mut out)? } else { expect_branches(a, o, set_operation, d, mut out)? }
+}
+
+priv fn expect_branches(a: Analysis, o: Output, node: u32, d: Demand, mut out: Vec<Use>) fails { Refusal } {
+    if a.tree.is_record(node, "RANGETBLREF") { return expect_output(a, Output { chain: branch_query(a, o.chain, node)?, column: o.column }, d, mut out)? }
+    expect_branches(a, o, a.tree.field(node, "larg")?, d, mut out)?
+    expect_branches(a, o, a.tree.field(node, "rarg")?, d, mut out)?
+}
+
+/// The end of the way back: a table column, or a value that is calculated.
+priv fn expect_known(a: Analysis, chain: Vec<u32>, expr: u32, d: Demand, mut out: Vec<Use>) fails { Refusal } {
+    let .Id(wanted) = d.wanted else { return }
+    let brand = brand_of(a, chain, expr)?
+    if brand is .Id(found) {
+        if found != wanted { out.push(clash(d, found)) }
+    } else if a.tree.is_record(expr, "VAR") {
+        out.push(clash(d, "${value_label(a, chain, expr)?}, which has no id type"))
+    } else if !d.may_be_made && reads_values(a, expr) {
+        out.push(clash(d, "an expression of which the id type is not known"))
+    }
+}
+
+/// Anything but constants in it, so its value can be an id of another type.
+priv fn reads_values(a: Analysis, node: u32) -> bool {
+    if a.tree.is_record(node, "VAR") || a.tree.is_record(node, "PARAM") { return true }
+    for item in a.tree.node(node).items {
+        if reads_values(a, item) { return true }
+    }
+    false
+}
+
+/// The table column a value is read from, for a message.
+priv fn value_label(a: Analysis, from: Vec<u32>, expr: u32) -> str fails { Refusal } {
+    let bare = beneath_casts(a, expr)?
+    if !a.tree.is_record(bare, "VAR") { return "an expression" }
+    let chain = outward(from, a.tree.int(bare, "varlevelsup")?)?
+    let var = if chain.len() == from.len() { beneath_join(a, current(chain), bare)? } else { bare }
+    let entry = entry_of(a, current(chain), a.tree.int(var, "varno")?)?
+    if !(origin_of(a, entry)? is .Table) { return "a column of a subquery" }
+    if a.catalog.column(a.tree.oid(entry, "relid")?, a.tree.int(var, "varattno")?) is .Some(c) { c.label.clone() } else { "a system column" }
+}
+
+/// The values an INSERT or UPDATE puts in columns, also through VALUES, SELECT and ON CONFLICT.
+priv fn stored_values(a: Analysis, chain: Vec<u32>, query: u32, mut out: Vec<Use>) fails { Refusal } {
+    let kind = a.tree.int(query, "commandType")?
+    if kind != CMD_INSERT && kind != CMD_UPDATE { return }
+    let entry = entry_of(a, query, a.tree.int(query, "resultRelation")?)?
+    let relid = a.tree.oid(entry, "relid")?
+    for target in stored_targets(a, query)? {
+        if a.tree.flag(target, "resjunk")? { continue }
+        let attno = a.tree.int(target, "resno")?
+        let .Some(column) = a.catalog.column(relid, attno) else { continue }
+        let wanted: Brand = if a.catalog.brands.get_cloned(column_key(relid, attno)) is .Some(b) { .Id(b) } else { .Plain }
+        expect(a, chain, a.tree.field(target, "expr")?, Demand { wanted, column: column.label.clone(), stored_not_null: column.not_null, may_be_made: true }, mut out)?
+    }
+}
+
+/// NOT NULL columns without a default that an INSERT leaves out.
+pub fn missing_columns(a: Analysis, query: u32) -> Vec<str> fails { Refusal } {
+    if a.tree.int(query, "commandType")? != CMD_INSERT { return [] }
+    let relid = a.tree.oid(entry_of(a, query, a.tree.int(query, "resultRelation")?)?, "relid")?
+    let given = [a.tree.int(t, "resno")? for t in a.tree.list(query, "targetList")?]
+    let out: Vec<str> = []
+    for attnum in a.catalog.attnums.get_cloned(relid) ?? [] {
+        if a.catalog.column(relid, attnum) is .Some(c) && c.not_null && !c.filled && !given.contains(attnum) { out.push(c.label.clone()) }
+    }
+    out
+}

@@ -1,0 +1,58 @@
+/// Finds the files to check. A file with the right ending is read or named in an error, never passed
+/// over: a query that is not checked would look like one that fits.
+namespace reylo_blood
+
+/// The Blood store holds copies of dependencies, not sources of this package.
+const STORE: str = ".blood"
+
+/// Every file below `dir` with this ending, in capitals too. In each folder files and folders come
+/// together in the order of their names, byte for byte: `0001_a.sql`, `0002_b/migration.sql`,
+/// `0003_c.sql`. Migrations run in that order.
+pub fn read_tree(dir: str, ending: str) -> Vec<NamedText> needs { std.sys.Fs } fails { Fault } {
+    let out: Vec<NamedText> = []
+    try { collect(dir, ending, mut out)? } catch {
+        std.sys.IoError { kind, path } => fail Fault { message: "cannot read $path: $kind" },
+        Fault { message } => fail Fault { message: message.clone() },
+    }
+    if out.len() == 0 { fail Fault { message: "no $ending files in $dir" } }
+    out
+}
+
+priv fn collect(dir: str, ending: str, mut out: Vec<NamedText>) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    entries.sort_by { x, y => x.name.cmp(y.name) }
+    for entry in entries {
+        let path = std.path.join(dir, entry.name)
+        if entry.name == STORE && !(entry.kind is .File) { continue }
+        // `Fs.stat` gives the link itself in v0.0.22, so a link asks what stands behind it.
+        let kind = if entry.kind is .Symlink { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind } else { entry.kind }
+        if kind is .Dir {
+            if entry.kind is .Symlink { fail Fault { message: "$path is a link to a folder, which is not followed; name that folder itself" } }
+            collect(path, ending, mut out)?
+            continue
+        }
+        // Reading a named pipe waits for ever.
+        if !(kind is .File) { fail Fault { message: "$path is not a regular file" } }
+        if std.text.lower(entry.name).ends_with(ending) {
+            let text = try { std.sys.Fs.read_text(path)? } catch {
+                std.Malformed { .. } => fail Fault { message: "$path is not UTF-8" },
+                std.sys.IoError { kind: why, .. } => fail Fault { message: "cannot read $path: $why" },
+            }
+            out.push(NamedText { file: path, text })
+        }
+    }
+}
+
+/// The migrations of `dir`: a file each, or a folder each with a `migration.sql`. Another `.sql` file
+/// next to a `migration.sql`, such as a way back, has no place in the order, so it is an error.
+pub fn read_migrations(dir: str) -> Vec<Migration> needs { std.sys.Fs } fails { Fault } {
+    let files = read_tree(dir, ".sql")?
+    for f in files {
+        let folder = std.path.parent(f.file) ?? ""
+        let main_file = std.path.join(folder, "migration.sql")
+        if f.file != main_file && files.any({ other => other.file == main_file }) {
+            fail Fault { message: "${f.file} stands next to a migration.sql; a migration folder holds one .sql file" }
+        }
+    }
+    [Migration { file: f.file.clone(), text: f.text.clone() } for f in files]
+}

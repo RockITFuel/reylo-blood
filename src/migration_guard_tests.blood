@@ -1,0 +1,107 @@
+namespace reylo_blood
+
+priv fn refused(text: str) -> str {
+    try {
+        let _ = migration_statements("m.sql", text)?
+        "allowed"
+    } catch { Diagnostic { line, message, .. } => "$line: ${message.split(" is not supported")[0]}" }
+}
+
+test "statements that change only their own database are allowed" {
+    for text in [
+        "CREATE TABLE a (b int); -- COMMIT;\nALTER TABLE a ALTER b SET NOT NULL",
+        "SELECT 'a; COMMIT'; COMMENT ON COLUMN a.b IS 'x'; COMMENT ON CONSTRAINT c ON a IS 'x'",
+        "CREATE UNIQUE INDEX i ON a (b); CREATE OR REPLACE VIEW v AS SELECT 1; DROP MATERIALIZED VIEW w",
+        "GRANT SELECT ON a TO reader; REVOKE ALL ON SCHEMA public FROM reader; ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO reader",
+        "DO $$$$ BEGIN PERFORM 1; END $$$$; WITH x AS (SELECT 1) INSERT INTO a SELECT 1; CREATE EXTENSION pg_trgm",
+        "CREATE RULE r AS ON UPDATE TO a DO ALSO (DELETE FROM a; NOTIFY x)",
+        "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; SELECT CASE WHEN true THEN 2 END; END; CREATE TABLE b (c int)",
+        "CREATE OR REPLACE PROCEDURE p() BEGIN ATOMIC SELECT 1; SELECT 2; END;",
+        "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout TO DEFAULT",
+        "SELECT dblink FROM a WHERE pg_read_file = 1",
+        "INSERT INTO pg_log_entries (id) VALUES (1); SELECT pg_log_total(1); CREATE TABLE pg_ls_x (a int)",
+        "CREATE TABLE IF NOT EXISTS dblink (a int); INSERT INTO public.dblink (a) VALUES (1); COMMENT ON FUNCTION pg_read_file(text) IS 'x'",
+        "CREATE FUNCTION span(begin int, stop int) RETURNS TABLE (begin int) LANGUAGE sql AS 'SELECT 1'; SELECT 2",
+        "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1 AS begin; SELECT 2 AS end; SELECT x.case FROM x; END; SELECT 2",
+        "CREATE SCHEMA a; CREATE SCHEMA IF NOT EXISTS b AUTHORIZATION me; CREATE SCHEMA AUTHORIZATION me; CREATE SCHEMA \"c\"",
+        "CREATE TABLE a (b int, tablespace text); ALTER TABLE a ALTER tablespace SET NOT NULL; ALTER TABLE a OWNER TO me",
+        "COMMENT ON TABLE a IS 'pg_database'; SELECT 1 FROM pg_roles",
+    ] { assert refused(text) == "allowed" }
+}
+
+test "statements that leave the transaction or the database are refused by name" {
+    let found = [refused(text) for text in [
+        "BEGIN", "SELECT 1;\nCOMMIT", "END", "SAVEPOINT x", "SET search_path = x", "SET LOCAL search_path = x", "SET lock_timeout = 0", "RESET ALL", "PREPARE TRANSACTION 'x'",
+        "COPY a TO PROGRAM 'cat'", "COPY a FROM '/tmp/x'", "CREATE DATABASE x", "ALTER DATABASE x SET a = 1", "DROP ROLE x", "CREATE USER x",
+        "CREATE TABLESPACE x LOCATION '/x'", "DROP SUBSCRIPTION x", "ALTER SYSTEM SET a = 1", "LOAD 'x'", "CREATE SERVER s FOREIGN DATA WRAPPER w",
+        "GRANT admin TO x", "GRANT CONNECT ON DATABASE x TO y", "COMMENT ON DATABASE x IS 'y'", "VACUUM a", "NOTIFY x",
+        "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; END; DROP DATABASE x",
+    ]]
+    assert found == [
+        "1: BEGIN", "2: COMMIT", "1: END", "1: SAVEPOINT", "1: SET", "1: SET", "1: SET", "1: RESET", "1: PREPARE TRANSACTION",
+        "1: COPY", "1: COPY", "1: CREATE DATABASE", "1: ALTER DATABASE", "1: DROP ROLE", "1: CREATE USER",
+        "1: CREATE TABLESPACE", "1: DROP SUBSCRIPTION", "1: ALTER SYSTEM", "1: LOAD", "1: CREATE SERVER",
+        "1: GRANT of a role", "1: GRANT ON DATABASE", "1: COMMENT DATABASE", "1: VACUUM", "1: NOTIFY",
+        "1: DROP DATABASE",
+    ]
+}
+
+test "a name in Unicode escapes is refused, because it can stand for any other name" {
+    for text in ["SELECT 1;\nSELECT U&\"harmless\\005fname\"()", "SELECT 1;\nUPDATE u&\"harmless\" SET a = 1", "SELECT 1;\nSELECT 1 AS U&\"a\""] {
+        assert refused(text) == "2: a name in Unicode escapes (U&\"...\")"
+    }
+    assert refused("SELECT U&'a\\0062', 'U&\"a\"', \"U&\"") == "allowed"
+    let query = try {
+        let _ = outside_call("SELECT U&\"harmless\"()")?
+        "accepted"
+    } catch { Refusal { .. } => "refused" }
+    assert query == "refused"
+}
+
+test "a statement behind the head or the body of a function is seen" {
+    for head in [
+        "CREATE FUNCTION f(begin int, stop int) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION f() RETURNS TABLE (begin int) LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION f(begin atomic) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1 AS begin; END",
+        "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1 AS case; SELECT CASE WHEN true THEN 1 END; END",
+        "CREATE OR REPLACE PROCEDURE f() BEGIN ATOMIC SELECT x.case FROM x; END",
+    ] { assert refused("$head;\nCOMMENT ON DATABASE x IS 'y'") == "2: COMMENT DATABASE" }
+    assert refused("SELECT 1;\nCREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT CASE WHEN true THEN 1; END; DROP DATABASE x") == "2: a function body (BEGIN ATOMIC) without its END"
+}
+
+test "an allowed kind of statement is refused in the form that reaches what is shared" {
+    let found = [refused(text) for text in [
+        "CREATE SCHEMA s GRANT CONNECT ON DATABASE x TO y", "CREATE SCHEMA IF NOT EXISTS s CREATE TABLE a (b int)", "CREATE SCHEMA AUTHORIZATION me GRANT a TO b",
+        "UPDATE pg_database SET datname = 'x'", "WITH x AS (DELETE FROM pg_catalog.\"pg_authid\" RETURNING 1) SELECT 1", "LOCK TABLE pg_auth_members", "UPDATE pg_group SET groname = 'x'",
+        "CREATE TABLE a (b int) TABLESPACE x", "CREATE TEMP TABLE a (b int) ON COMMIT DROP TABLESPACE \"x\"", "CREATE TABLE a (b int PRIMARY KEY USING INDEX TABLESPACE x)",
+        "ALTER TABLE a SET TABLESPACE x", "ALTER INDEX ALL IN TABLESPACE x SET TABLESPACE y", "CREATE FUNCTION f() RETURNS int AS '/x', 'y' LANGUAGE C", "CREATE FUNCTION f() RETURNS int LANGUAGE 'c' AS '/x', 'y'",
+        "GRANT SELECT ON LARGE OBJECT 1 TO x", "GRANT SET ON PARAMETER a TO x", "REVOKE CREATE ON TABLESPACE a FROM x", "COMMENT ON LARGE OBJECT 1 IS 'x'", "COMMENT ON ROLE x IS 'y'",
+        "ALTER LARGE OBJECT 1 OWNER TO x", "SECURITY LABEL ON ROLE x IS 'y'", "REASSIGN OWNED BY a TO b", "DROP OWNED BY a",
+    ]]
+    assert found == [
+        "1: CREATE SCHEMA with GRANT", "1: CREATE SCHEMA with CREATE", "1: CREATE SCHEMA with GRANT",
+        "1: UPDATE with pg_database, which all databases share,", "1: WITH with pg_authid, which all databases share,", "1: LOCK with pg_auth_members, which all databases share,", "1: UPDATE with pg_group, which all databases share,",
+        "1: CREATE TABLE with TABLESPACE", "1: CREATE TABLE with TABLESPACE", "1: CREATE TABLE with TABLESPACE",
+        "1: ALTER TABLE with TABLESPACE", "1: ALTER INDEX with TABLESPACE", "1: CREATE FUNCTION from a C library", "1: CREATE FUNCTION from a C library",
+        "1: GRANT ON LARGE", "1: GRANT ON PARAMETER", "1: REVOKE ON TABLESPACE", "1: COMMENT LARGE", "1: COMMENT ROLE",
+        "1: ALTER LARGE", "1: SECURITY LABEL", "1: REASSIGN OWNED", "1: DROP OWNED",
+    ]
+}
+
+test "calls that reach outside the database are refused by name" {
+    let found = [refused(text) for text in [
+        "SELECT 1;\nSELECT dblink_exec('x', 'y')", "SELECT pg_catalog.lo_export(1, '/x')", "INSERT INTO a SELECT \"pg_read_file\" ('/x')",
+        "SELECT pg_ls_dir('/')", "SELECT pg_terminate_backend(1)", "SELECT set_config('search_path', 'public', true)", "SELECT 'x",
+    ]]
+    assert found == [
+        "2: dblink_exec", "1: lo_export", "1: pg_read_file", "1: pg_ls_dir", "1: pg_terminate_backend", "1: set_config",
+        "1: a quote or comment that is never closed",
+    ]
+}
+
+test "only the major version the inference is checked against is accepted" {
+    assert version_problem("160014").is_none()
+    assert version_problem("180001") is .Some(m) && m.starts_with("Postgres 16 is needed, this server is 18")
+    assert version_problem("150009").is_some() && version_problem("").is_some()
+}

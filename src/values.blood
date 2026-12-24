@@ -1,0 +1,67 @@
+/// Field types for the Postgres types that have no Blood type of their own. `pkg/pg` parses them,
+/// but its types do not implement `sql.FromVal`, and an impl must sit with the trait or the type.
+namespace reylo_blood
+
+@derive(Copy, Eq, Show)
+pub struct Timestamptz { pub value: pg.Timestamptz }
+
+@derive(Copy, Eq, Show)
+pub struct Date { pub value: pg.Date }
+
+@derive(Copy, Eq, Show)
+pub struct Uuid { pub value: pg.Uuid }
+
+@derive(Eq, Show)
+pub struct Numeric { pub value: pg.Numeric }
+
+/// JSON as text, checked to be valid JSON.
+@derive(Eq, Show)
+pub struct Jsonb { pub value: pg.Jsonb }
+
+/// Postgres does not say whether an array holds nulls, so an element is optional.
+@derive(Eq, Show)
+pub struct TextArray { pub items: Vec<Option<str>> }
+
+priv fn text_of(v: sql.Val) -> str fails { sql.Error } { sql.FromVal.from_val(v)? }
+
+impl sql.FromVal for Timestamptz {
+    fn from_val(v: sql.Val) -> Timestamptz fails { sql.Error } {
+        let text = text_of(v)?
+        try { Timestamptz { value: pg.Timestamptz.parse(text)? } } catch { _ => fail sql.Error.Decode }
+    }
+}
+
+impl sql.FromVal for Date {
+    fn from_val(v: sql.Val) -> Date fails { sql.Error } {
+        let text = text_of(v)?
+        try { Date { value: pg.Date.parse(text)? } } catch { _ => fail sql.Error.Decode }
+    }
+}
+
+impl sql.FromVal for Uuid {
+    fn from_val(v: sql.Val) -> Uuid fails { sql.Error } {
+        let text = text_of(v)?
+        try { Uuid { value: pg.Uuid.parse(text)? } } catch { _ => fail sql.Error.Decode }
+    }
+}
+
+impl sql.FromVal for Numeric {
+    fn from_val(v: sql.Val) -> Numeric fails { sql.Error } {
+        let text = text_of(v)?
+        try { Numeric { value: pg.Numeric.parse(text)? } } catch { _ => fail sql.Error.Decode }
+    }
+}
+
+impl sql.FromVal for Jsonb {
+    fn from_val(v: sql.Val) -> Jsonb fails { sql.Error } {
+        let text = text_of(v)?
+        try { Jsonb { value: pg.Jsonb.parse(text)? } } catch { _ => fail sql.Error.Decode }
+    }
+}
+
+impl sql.FromVal for TextArray {
+    fn from_val(v: sql.Val) -> TextArray fails { sql.Error } {
+        let text = text_of(v)?
+        try { TextArray { items: pg.decode_text_array(text)? } } catch { _ => fail sql.Error.Decode }
+    }
+}

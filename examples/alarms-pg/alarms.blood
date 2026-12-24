@@ -1,0 +1,62 @@
+/// What the queries in `queries/alarms.sql` take and give.
+namespace alarms
+
+pub struct AlarmParams {
+    pub alarm_id: AlarmId,
+}
+
+pub struct RaiseParams {
+    pub id: AlarmId,
+    pub device_id: DeviceId,
+    pub rule: str,
+    pub message: str,
+}
+
+pub struct RuleParams {
+    pub device_id: DeviceId,
+    pub rule: str,
+}
+
+pub struct AcknowledgeParams {
+    pub alarm_id: AlarmId,
+    pub acknowledged_by: str,
+}
+
+@derive(sql.Row)
+pub struct RaisedRow {
+    pub id: AlarmId,
+    pub state: AlarmState,
+    pub raised_at: reylo_blood.Timestamptz,
+}
+
+@derive(sql.Row)
+pub struct AlarmRow {
+    pub id: AlarmId,
+    pub device_id: DeviceId,
+    pub message: str,
+    pub state: AlarmState,
+    pub acknowledged_at: Option<reylo_blood.Timestamptz>,
+    pub acknowledged_by: Option<str>,
+    pub snoozed_until: Option<reylo_blood.Timestamptz>,
+    pub labels: reylo_blood.TextArray,
+}
+
+@derive(sql.Row)
+pub struct RepeatsRow {
+    pub id: AlarmId,
+    pub repeats: i32,
+}
+
+@derive(Copy, sql.Row)
+pub struct TotalsRow {
+    pub alarms: i64,
+    pub downtime_seconds: Option<i64>,
+    pub last_raised_at: Option<reylo_blood.Timestamptz>,
+}
+
+@derive(sql.Row)
+pub struct AcknowledgedRow {
+    pub id: AlarmId,
+    pub state: AlarmState,
+    pub acknowledged_at: Option<reylo_blood.Timestamptz>,
+}

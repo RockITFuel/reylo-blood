@@ -1,0 +1,75 @@
+namespace reylo_blood
+
+const SAMPLE: str = """
+    /// struct Fake { a: u8 }
+    namespace app.cases
+
+    pub struct TenantId { pub raw: str }
+
+    fn helper() -> str { "struct Not { a: u8 }" }
+
+    @derive(sql.Row, Eq)
+    pub struct CaseRow {
+        // comment: str
+        pub id: app.TenantId,
+        pub r#region: Option< std.Vec<u8> > = .None,
+        @sql.Row(column: "type_name")
+        kind: str
+        priv note: Option<Option<str>>, pub at: i64 = f(1, 2), last: bool
+    }
+
+    @derive(Eq)
+    enum Status { Open, r#match, Paid }
+    enum Deep { A(u8), B }
+    struct Box2<T> { a: T }
+    """
+
+priv fn sample() -> Sources {
+    let s = Sources.empty()
+    s.add_file("a.blood", SAMPLE)
+    s
+}
+
+test "structs are read with columns, types and lines" {
+    let s = sample()
+    assert s.types.len() == 5
+    let .Some(row) = s.find("app.cases", "CaseRow") else { return assert false }
+    assert row.full == "app.cases.CaseRow" && row.line == 9 && row.derives == ["sql.Row", "Eq"]
+    let .Struct(fields) = row.body else { return assert false }
+    let seen = ["${f.line} ${f.name}=${f.column}:${f.ty}" for f in fields]
+    assert seen == [
+        "11 id=id:app.TenantId", "12 region=region:Option<Vec<u8>>", "14 kind=type_name:str",
+        "15 note=note:Option<Option<str>>", "15 at=at:i64", "15 last=last:bool",
+    ]
+}
+
+test "enums are read; a generic struct is marked, not guessed" {
+    let s = sample()
+    let .Some(status) = s.find("", "app.cases.Status") else { return assert false }
+    assert status.derives == ["Eq"] && status.body is .Enum { variants, plain } && plain && variants == ["Open", "match", "Paid"]
+    assert s.find("app.cases", "Deep") is .Some(deep) && deep.body is .Enum { plain: p, .. } && !p
+    assert s.find("app.cases", "Box2") is .Some(generic) && generic.body is .Unsupported(_)
+    assert s.find("other", "CaseRow").is_none()
+}
+
+test "a column named like a keyword gets the raw spelling" {
+    assert field_spelling("region") == "r#region" && field_spelling("match") == "r#match" && field_spelling("type") == "type"
+    assert strip_raw("r#type") == "type" && strip_raw("route") == "route"
+}
+
+test "only @sql.Row names the column that is read" {
+    let s = Sources.empty()
+    s.add_file("a.blood", "namespace x\nstruct R {\n  @sql.Patch(column: \"written\")\n  a: str\n  @sql.Row(column: \"read\") @sql.Patch(column: \"written\")\n  b: str\n}")
+    let .Some(row) = s.find("x", "R") else { return assert false }
+    let .Struct(fields) = row.body else { return assert false }
+    assert [f.column.clone() for f in fields] == ["a", "read"]
+}
+
+test "two declarations with one name count as none" {
+    let s = Sources.empty()
+    s.add_file("a.blood", "namespace x\nstruct Id { value: str }")
+    s.add_file("b.blood", "namespace x\n\nstruct Id { value: str, more: str }")
+    let .Some(found) = s.find("x", "Id") else { return assert false }
+    assert found.body is .Unsupported(why) && why == "it is declared twice, also at b.blood:3"
+    assert mismatch(s, "x", "Id", .Branded("Id")) == Option<str>.Some("Id is not supported: it is declared twice, also at b.blood:3")
+}

@@ -1,0 +1,27 @@
+/// Structs with mistakes in them. `blood check` accepts this file, `reylo_blood` does not.
+namespace alarms_broken
+
+pub struct DeviceParams {
+    pub device_id: alarms.DeviceId,
+}
+
+pub struct SwappedParams {
+    pub device_id: alarms.AlarmId,
+}
+
+@derive(sql.Row)
+pub struct WrongTypeRow {
+    pub id: alarms.AlarmId,
+    pub repeats: str,
+}
+
+@derive(sql.Row)
+pub struct SnoozeRow {
+    pub id: alarms.AlarmId,
+    pub snoozed_until: reylo_blood.Timestamptz,
+}
+
+@derive(sql.Row)
+pub struct MessageRow {
+    pub message: str,
+}

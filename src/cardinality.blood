@@ -1,0 +1,249 @@
+/// How many rows a query can give. Every rule here proves "at most one"; without a proof the
+/// answer is many.
+namespace reylo_blood
+
+const LIMIT_WITH_TIES: i64 = 1
+const ON_CONFLICT_NOTHING: i64 = 1
+
+/// The casts Postgres puts around `LIMIT 1`.
+priv fn widens_integer(function: u32) -> bool {
+    let from_int4: u32 = 481
+    let from_int2: u32 = 754
+    function == from_int4 || function == from_int2
+}
+
+pub fn rows_of_query(a: Analysis, chain: Vec<u32>) -> Rows fails { Refusal } {
+    let query = current(chain)
+    match a.tree.int(query, "commandType")? {
+        CMD_SELECT => rows_of_select(a, chain)?,
+        CMD_INSERT => if outputs(a, query)?.len() == 0 { .Exec } else { rows_of_insert(a, chain)? },
+        CMD_UPDATE | CMD_DELETE => {
+            if outputs(a, query)?.len() == 0 { return .Exec }
+            if target_of(a, query)? is .Some(table) && !table.has_rules && at_most_one(a, chain)? { .Optional } else { .Many }
+        }
+        5 => fail Refusal { what: "MERGE" },
+        other => fail Refusal { what: "a statement of type $other" },
+    }
+}
+
+priv fn target_of(a: Analysis, query: u32) -> Option<view Relation> fails { Refusal } {
+    let entry = entry_of(a, query, a.tree.int(query, "resultRelation")?)?
+    a.catalog.relations.get_view(a.tree.oid(entry, "relid")?)
+}
+
+priv fn rows_of_insert(a: Analysis, chain: Vec<u32>) -> Rows fails { Refusal } {
+    let query = current(chain)
+    let .Some(table) = target_of(a, query)? else { return .Many }
+    if table.has_rules || a.tree.flag(query, "hasTargetSRFs")? || !(at_most_one(a, chain)?) { return .Many }
+    // Only INSERT ... VALUES of one row is certain to give it back.
+    let reads_rows = a.tree.list(a.tree.field(query, "jointree")?, "fromlist")?.len() > 0
+    if reads_rows || table.kind != "r" || table.can_drop_rows { return .Optional }
+    let conflict = a.tree.field(query, "onConflict")?
+    if a.tree.is_null(conflict) { return .One }
+    let can_skip = a.tree.int(conflict, "action")? == ON_CONFLICT_NOTHING || !a.tree.is_null(a.tree.field(conflict, "onConflictWhere")?)
+    if can_skip { .Optional } else { .One }
+}
+
+priv fn rows_of_select(a: Analysis, chain: Vec<u32>) -> Rows fails { Refusal } {
+    let query = current(chain)
+    let rows = rows_before_limit(a, chain)?
+    let count = a.tree.field(query, "limitCount")?
+    let has_offset = !a.tree.is_null(a.tree.field(query, "limitOffset")?)
+    if a.tree.is_null(count) { return if rows is .One && has_offset { .Optional } else { rows } }
+    let limit = integer_constant(a, count)?
+    if rows is .One && !has_offset && limit is .Some(n) && n >= 1 { return .One }
+    // WITH TIES gives every row that sorts equal to the last one.
+    let cut = limit is .Some(m) && m <= 1 && a.tree.int(query, "limitOption")? != LIMIT_WITH_TIES
+    if cut || !(rows is .Many) { .Optional } else { .Many }
+}
+
+/// The value of a bigint constant, or of a smaller integer in the cast to bigint. LIMIT itself is a
+/// bigint, so behind any other function (`'0.1'::real`) the bytes of a constant are not its value.
+priv fn integer_constant(a: Analysis, expr: u32) -> Option<u64> fails { Refusal } {
+    if a.tree.is_record(expr, "FUNCEXPR") && widens_integer(a.tree.oid(expr, "funcid")?) {
+        return integer_constant(a, a.tree.list(expr, "args")?[0])?
+    }
+    if !a.tree.is_record(expr, "CONST") || a.tree.flag(expr, "constisnull")? { return .None }
+    // `4 [ 1 0 0 0 0 0 0 0 ]`: signed bytes, the lowest first on the platforms Blood runs on.
+    let bytes: view Vec<u32> = a.tree.node(a.tree.field(expr, "constvalue")?).items
+    let value: u64 = 0
+    for i in 1..bytes.len() - 1 {
+        let byte = std.num.parse_i64(a.tree.node(bytes[i]).text) ?? 0
+        if i <= 7 { value += (byte.to_u64() & 0xFF) << ((i - 1) * 8) } else if byte != 0 { return .None }
+    }
+    .Some(value)
+}
+
+priv fn rows_before_limit(a: Analysis, chain: Vec<u32>) -> Rows fails { Refusal } {
+    let t: view NodeTree = a.tree
+    let query = current(chain)
+    if !t.is_null(t.field(query, "setOperations")?) || t.flag(query, "hasTargetSRFs")? { return .Many }
+    let grouped = t.list(query, "groupClause")?.len() > 0
+    if t.list(query, "groupingSets")?.len() > 0 { return .Many }
+    let has_having = !t.is_null(t.field(query, "havingQual")?)
+    if !grouped && (t.flag(query, "hasAggs")? || has_having) { return if has_having { .Optional } else { .One } }
+    let source = t.field(query, "jointree")?
+    if t.list(source, "fromlist")?.len() == 0 {
+        return if t.is_null(t.field(source, "quals")?) { .One } else { .Optional }
+    }
+    if at_most_one(a, chain)? { .Optional } else { .Many }
+}
+
+/// What is known of a FROM item for the whole result.
+priv struct Held {
+    /// At most one row of it takes part: a unique index whose columns all equal something fixed, or
+    /// a query that gives at most one row each time it runs.
+    items: Vec<i64>,
+    /// And that row is the same one wherever it takes part, so its columns are fixed values.
+    fixed: Vec<i64>,
+}
+
+/// Every FROM item is held to one row.
+priv fn at_most_one(a: Analysis, chain: Vec<u32>) -> bool fails { Refusal } {
+    let query = current(chain)
+    let source = a.tree.field(query, "jointree")?
+    if has_full_join(a, source)? { return false }
+    let items: Vec<i64> = []
+    members(a, source, mut items)?
+    let known = conditions(a, query)?
+    let held = Held { items: [], fixed: [] }
+    let progress = true
+    while progress {
+        progress = false
+        for item in items {
+            if held.fixed.contains(item) { continue }
+            let kind = holding(a, chain, item, known, held.fixed)?
+            if !(kind is .Free) && !held.items.contains(item) {
+                held.items.push(item)
+                progress = true
+            }
+            if kind is .Fixed {
+                held.fixed.push(item)
+                progress = true
+            }
+        }
+    }
+    held.items.len() == items.len()
+}
+
+/// A FULL JOIN of two single rows that do not match gives two rows.
+priv fn has_full_join(a: Analysis, item: u32) -> bool fails { Refusal } {
+    if a.tree.is_record(item, "FROMEXPR") {
+        for part in a.tree.list(item, "fromlist")? {
+            if has_full_join(a, part)? { return true }
+        }
+        return false
+    }
+    a.tree.is_record(item, "JOINEXPR") && (a.tree.int(item, "jointype")? == JOIN_FULL
+        || has_full_join(a, a.tree.field(item, "larg")?)? || has_full_join(a, a.tree.field(item, "rarg")?)?)
+}
+
+@derive(Copy, Eq)
+priv enum Holding { Free, Single, Fixed }
+
+priv fn holding(a: Analysis, chain: Vec<u32>, item: i64, known: Vec<Condition>, fixed: Vec<i64>) -> Holding fails { Refusal } {
+    let query = current(chain)
+    let entry = entry_of(a, query, item)?
+    let origin = origin_of(a, entry)?
+    match origin {
+        .Subquery | .Cte => {
+            let inner = derived_query(a, chain, entry, origin)?
+            if rows_of_query(a, inner)? is .Many { return .Free }
+            if repeats(a, query, current(inner), 0, fixed)? { .Fixed } else { .Single }
+        }
+        .Table => {
+            let relid = a.tree.oid(entry, "relid")?
+            let .Some(table) = a.catalog.relations.get_view(relid) else { return .Free }
+            if table.has_children { return .Free }
+            for index in a.catalog.uniques {
+                if index.relid == relid && holds_one_row(a, query, item, index, known, fixed)? { return .Fixed }
+            }
+            .Free
+        }
+        _ => .Free,
+    }
+}
+
+priv fn holds_one_row(a: Analysis, query: u32, item: i64, index: UniqueIndex, known: Vec<Condition>, fixed: Vec<i64>) -> bool fails { Refusal } {
+    for k in 0..index.keys.len() {
+        let equals_fixed = false
+        for c in known {
+            if c.reach.contains(item) && fixes_key(a, query, item, index, k, c.expr, fixed)? { equals_fixed = true }
+        }
+        if !equals_fixed { return false }
+    }
+    if index.predicate.is_empty() { return true }
+    predicate_holds(a, query, item, index, known)?
+}
+
+/// `key = fixed value`, with an equality of the index and its collation.
+priv fn fixes_key(a: Analysis, query: u32, item: i64, index: UniqueIndex, k: u64, expr: u32, fixed: Vec<i64>) -> bool fails { Refusal } {
+    let t: view NodeTree = a.tree
+    if !t.is_record(expr, "OPEXPR") || !index.equality[k].contains(t.oid(expr, "opno")?) { return false }
+    if index.collations[k] != 0 && t.oid(expr, "inputcollid")? != index.collations[k] { return false }
+    let sides = t.list(expr, "args")?
+    for s in 0..2u64 {
+        let column = beneath_casts(a, sides[s])?
+        if !t.is_record(column, "VAR") || t.int(column, "varlevelsup")? != 0 { continue }
+        let var = beneath_join(a, query, column)?
+        let is_key = t.int(var, "varno")? == item && t.int(var, "varattno")? == index.keys[k]
+        if is_key && is_fixed(a, query, sides[1 - s], fixed)? { return true }
+    }
+    false
+}
+
+/// A partial index counts only when the query asks for what its predicate says: the same
+/// condition word for word, or IS NOT NULL on a column that cannot be null here.
+priv fn predicate_holds(a: Analysis, query: u32, item: i64, index: UniqueIndex, known: Vec<Condition>) -> bool fails { Refusal } {
+    let predicate = NodeTree.parse(index.predicate)?
+    let wanted: Vec<u32> = []
+    predicate_parts(predicate, predicate.root, mut wanted)?
+    for part in wanted {
+        let found = false
+        for c in known {
+            if !c.reach.contains(item) { continue }
+            if same_condition(a, query, item, c.expr, predicate, part)? || excludes_null(a, query, item, c.expr, predicate, part)? { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn predicate_parts(p: NodeTree, node: u32, mut out: Vec<u32>) fails { Refusal } {
+    if p.node(node).shape is .List {
+        for part in p.elements(node) { predicate_parts(p, part, mut out)? }
+    } else if p.is_record(node, "BOOLEXPR") && p.text(node, "boolop")? == "and" {
+        for part in p.list(node, "args")? { predicate_parts(p, part, mut out)? }
+    } else {
+        out.push(node)
+    }
+}
+
+/// The condition `expr` is only true with a value in the column that the predicate wants IS NOT NULL.
+priv fn excludes_null(a: Analysis, query: u32, item: i64, expr: u32, p: NodeTree, part: u32) -> bool fails { Refusal } {
+    if !p.is_record(part, "NULLTEST") || p.int(part, "nulltesttype")? != 1 { return false }
+    let column = p.field(part, "arg")?
+    if !p.is_record(column, "VAR") { return false }
+    let attno = p.int(column, "varattno")?
+    let needed: Vec<Present> = []
+    needed_when_true(a, query, expr, mut needed)?
+    needed.any({ n => n.varno == item && n.attno == attno })
+}
+
+/// Labels that say where a node was written or how it is numbered, not what it means.
+priv fn is_position(label: str) -> bool {
+    label == "location" || label == "varno" || label == "varnosyn" || label == "varattnosyn" || label == "varnullingrels"
+}
+
+priv fn same_condition(a: Analysis, query: u32, item: i64, left: u32, p: NodeTree, right: u32) -> bool fails { Refusal } {
+    let from = if a.tree.is_record(left, "VAR") { beneath_join(a, query, left)? } else { left }
+    let x: view Node = a.tree.node(from)
+    let y: view Node = p.node(right)
+    if x.shape != y.shape || x.text != y.text || x.items.len() != y.items.len() { return false }
+    if x.shape is .Record && x.text == "VAR" && a.tree.int(from, "varno")? != item { return false }
+    for i in 0..x.items.len() {
+        if x.shape is .Record && is_position(x.labels[i]) { continue }
+        if !(same_condition(a, query, item, x.items[i], p, y.items[i])?) { return false }
+    }
+    true
+}

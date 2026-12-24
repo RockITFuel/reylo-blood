@@ -1,0 +1,134 @@
+/// Which id type a value is. A column gets its brand from the catalog; this file follows it
+/// through joins, subqueries and expressions.
+namespace reylo_blood
+
+@derive(Eq)
+pub enum Brand {
+    /// Null or a constant: fits every id type.
+    Anything,
+    /// The parameter with this number. `id_uses.blood` holds it to the values around it.
+    Given(u64),
+    Plain,
+    Id(str),
+}
+
+/// The brand of an output column, with a parameter as what the params struct says it is.
+pub fn settled_brand(a: Analysis, chain: Vec<u32>, column: i64) -> Brand fails { Refusal } {
+    let found = output_brand(a, chain, column)?
+    let .Given(n) = found else { return found }
+    if n <= a.params.len() && !a.params[n - 1].brand.is_empty() { .Id(a.params[n - 1].brand.clone()) } else { .Plain }
+}
+
+priv fn output_brand(a: Analysis, chain: Vec<u32>, column: i64) -> Brand fails { Refusal } {
+    let query = current(chain)
+    let set_operation = a.tree.field(query, "setOperations")?
+    if !a.tree.is_null(set_operation) { return set_brand(a, chain, set_operation, column)? }
+    brand_of(a, chain, a.tree.field(output_entry(a, query, column)?, "expr")?)?
+}
+
+priv fn set_brand(a: Analysis, chain: Vec<u32>, node: u32, column: i64) -> Brand fails { Refusal } {
+    if a.tree.is_record(node, "RANGETBLREF") { return output_brand(a, branch_query(a, chain, node)?, column)? }
+    let left = set_brand(a, chain, a.tree.field(node, "larg")?, column)?
+    let right = set_brand(a, chain, a.tree.field(node, "rarg")?, column)?
+    join_brands(left, right)
+}
+
+/// Values of two different id types together are a plain value. A parameter takes the brand of the
+/// values it stands with; `id_uses.blood` checks that it has it.
+priv fn join_brands(left: Brand, right: Brand) -> Brand {
+    if left is .Anything || (left is .Given(_) && right is .Id(_)) { return right.clone() }
+    if right is .Anything || left == right || (right is .Given(_) && left is .Id(_)) { return left.clone() }
+    .Plain
+}
+
+priv fn common_brand(a: Analysis, chain: Vec<u32>, exprs: Vec<u32>) -> Brand fails { Refusal } {
+    let out: Brand = .Anything
+    for e in exprs { out = join_brands(out, brand_of(a, chain, e)?) }
+    out
+}
+
+priv fn brand_of(a: Analysis, chain: Vec<u32>, expr: u32) -> Brand fails { Refusal } {
+    let t: view NodeTree = a.tree
+    match t.node(expr).text {
+        "CONST" | "" => .Anything,
+        "PARAM" => {
+            let n = given_param(a, expr)?
+            if n > 0 { return .Given(n) }
+            if t.int(expr, "paramkind")? == PARAM_MULTIEXPR { output_brand_of(a, multiexpr_source(a, chain, expr)?)? } else { .Plain }
+        }
+        "SUBLINK" => {
+            if t.int(expr, "subLinkType")? != SUBLINK_VALUE { return .Plain }
+            output_brand_of(a, first_output(a, chain, expr)?)?
+        }
+        "VAR" => column_brand(a, chain, expr)?,
+        "RELABELTYPE" | "COLLATEEXPR" | "COERCETODOMAIN" => brand_of(a, chain, t.field(expr, "arg")?)?,
+        "COALESCEEXPR" | "MINMAXEXPR" => common_brand(a, chain, t.list(expr, "args")?)?,
+        "CASEEXPR" => {
+            let results = [t.field(arm, "result")? for arm in t.list(expr, "args")?]
+            results.push(t.field(expr, "defresult")?)
+            common_brand(a, chain, results)?
+        }
+        "NULLIFEXPR" => brand_of(a, chain, t.list(expr, "args")?[0])?,
+        "AGGREF" => {
+            let name = a.catalog.function_name(t.oid(expr, "aggfnoid")?)
+            if name == "min" || name == "max" { brand_of(a, chain, t.field(t.list(expr, "args")?[0], "expr")?)? } else { .Plain }
+        }
+        _ => .Plain,
+    }
+}
+
+priv fn column_brand(a: Analysis, from: Vec<u32>, reference: u32) -> Brand fails { Refusal } {
+    let t: view NodeTree = a.tree
+    let chain = outward(from, t.int(reference, "varlevelsup")?)?
+    let query = current(chain)
+    let attno = t.int(reference, "varattno")?
+    if attno < 1 { return .Plain }
+    let entry = entry_of(a, query, t.int(reference, "varno")?)?
+    let origin = origin_of(a, entry)?
+    match origin {
+        .Table => if a.catalog.brands.get_cloned(column_key(t.oid(entry, "relid")?, attno)) is .Some(b) { .Id(b) } else { .Plain },
+        .Subquery | .Cte => output_brand(a, derived_query(a, chain, entry, origin)?, attno)?,
+        .Join => brand_of(a, chain, t.list(entry, "joinaliasvars")?[attno.to_u64() - 1])?,
+        .Values => common_brand(a, chain, values_column(a, entry, attno)?)?,
+        _ => .Plain,
+    }
+}
+
+priv fn values_column(a: Analysis, entry: u32, attno: i64) -> Vec<u32> fails { Refusal } {
+    [a.tree.elements(row)[attno.to_u64() - 1] for row in a.tree.list(entry, "values_lists")?]
+}
+
+/// Output column `column` of the innermost query of `chain`.
+priv struct Output {
+    chain: Vec<u32>,
+    column: i64,
+}
+
+priv fn output_brand_of(a: Analysis, o: Output) -> Brand fails { Refusal } { output_brand(a, o.chain, o.column)? }
+
+/// The one column of a subquery inside an expression.
+priv fn first_output(a: Analysis, chain: Vec<u32>, sublink: u32) -> Output fails { Refusal } {
+    let query = a.tree.field(sublink, "subselect")?
+    Output { chain: inward(chain, query), column: a.tree.int(outputs(a, query)?[0], "resno")? }
+}
+
+/// Where `SET (a, b) = (SELECT ...)` reads a value: the number of the subquery is in the high half
+/// of `paramid`, the column in the low half.
+priv fn multiexpr_source(a: Analysis, chain: Vec<u32>, expr: u32) -> Output fails { Refusal } {
+    let id = a.tree.int(expr, "paramid")?
+    for target in stored_targets(a, current(chain))? {
+        let source = a.tree.field(target, "expr")?
+        if a.tree.is_record(source, "SUBLINK") && a.tree.int(source, "subLinkType")? == SUBLINK_MULTIEXPR && a.tree.int(source, "subLinkId")? == id >> 16 {
+            return Output { chain: inward(chain, a.tree.field(source, "subselect")?), column: id & 0xFFFF }
+        }
+    }
+    fail Refusal { what: "SET (...) = (SELECT ...) without its subquery", at: expr_at(a, expr) }
+}
+
+/// The values an INSERT or UPDATE stores, also those of ON CONFLICT DO UPDATE.
+priv fn stored_targets(a: Analysis, query: u32) -> Vec<u32> fails { Refusal } {
+    let out = a.tree.list(query, "targetList")?
+    let conflict = a.tree.field(query, "onConflict")?
+    if !a.tree.is_null(conflict) { out.append_move(a.tree.list(conflict, "onConflictSet")?) }
+    out
+}

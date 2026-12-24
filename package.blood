@@ -1,0 +1,16 @@
+/// Checks plain `.sql` queries against your migrations and the Blood structs they fill, with a real PostgreSQL as the type checker.
+Package {
+    name: "reylo_blood"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Db, .Env, .Process, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "syntax", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

@@ -1,0 +1,153 @@
+/// Holds what Postgres says about a query next to the structs and the header it is used with.
+namespace reylo_blood
+
+priv struct Checked {
+    query: str,
+    file: str,
+    problems: Vec<Diagnostic>,
+}
+
+priv fn Checked.add(mut c: Checked, file: str, line: u64, message: str) {
+    let found = Diagnostic { file: file.clone(), line, message: "${c.query}: $message" }
+    if !c.problems.contains(found) { c.problems.push(found) }
+}
+
+/// The fields of the struct a header names, or a problem at the header line.
+priv fn struct_fields(mut c: Checked, sources: Sources, named: StructRef) -> Option<view SourceType> from { sources } {
+    let .Some(declared) = sources.find("", named.name) else {
+        c.add(c.file.clone(), named.line, "no struct ${named.name} in the Blood sources (write its full name)")
+        return .None
+    }
+    match declared.body {
+        .Struct(_) => .Some(declared),
+        .Enum { .. } => {
+            c.add(c.file.clone(), named.line, "${named.name} is an enum, not a struct")
+            .None
+        }
+        .Unsupported(why) => {
+            c.add(declared.file, declared.line, "${named.name} is not supported: $why")
+            .None
+        }
+    }
+}
+
+/// What the params struct says about `$1..$n`, read before the analysis because a parameter that
+/// is not an Option is never null.
+pub fn param_facts(sources: Sources, q: Query) -> Vec<ParamFact> {
+    let .Some(named) = q.params else { return [] }
+    let .Some(declared) = sources.find("", named.name) else { return [] }
+    let .Struct(fields) = declared.body else { return [] }
+    let out: Vec<ParamFact> = []
+    for f in fields {
+        let (base, optional) = split_option(f.ty)
+        let brand = if sources.find(declared.home, base) is .Some(t) && t.body is .Struct(inner) && inner.len() == 1 && inner[0].ty == "str" { last_segment(t.full) } else { "" }
+        out.push(ParamFact { not_null: !optional, brand })
+    }
+    out
+}
+
+pub fn compare(catalog: Catalog, sources: Sources, q: Query, facts: QueryFacts) -> Vec<Diagnostic> {
+    let c = Checked { query: q.name.clone(), file: q.file.clone(), problems: [] }
+    compare_rows(mut c, q, facts)
+    compare_columns(mut c, catalog, sources, q, facts)
+    compare_params(mut c, catalog, sources, q, facts)
+    for column in facts.missing { c.add(q.file, q.line, "the INSERT leaves out $column, which is NOT NULL without a default") }
+    c.problems
+}
+
+priv fn compare_rows(mut c: Checked, q: Query, facts: QueryFacts) {
+    if q.rows == facts.rows { return }
+    let why = match facts.rows {
+        .Exec => "the statement returns no rows",
+        .One => "it always gives one row",
+        .Optional => "it gives one row or none",
+        .Many => "nothing proves that it gives at most one row",
+    }
+    c.add(q.file, q.line, "expected ${facts.rows.word()}, found ${q.rows.word()}: $why")
+}
+
+priv fn compare_columns(mut c: Checked, catalog: Catalog, sources: Sources, q: Query, facts: QueryFacts) {
+    let .Some(named) = q.row else {
+        if facts.columns.len() > 0 { c.add(q.file, q.line, "it returns ${facts.columns.len()} columns, but the header has no `-- row:`") }
+        return
+    }
+    if facts.columns.len() == 0 {
+        c.add(q.file, named.line, "the statement returns nothing, so it has no `-- row:`")
+        return
+    }
+    let .Some(declared) = struct_fields(mut c, sources, named) else { return }
+    if !declared.derives.contains("sql.Row") { c.add(declared.file, declared.line, "${named.name} needs @derive(sql.Row)") }
+    let .Struct(fields) = declared.body else { return }
+    for i in 0..facts.columns.len() {
+        let column: view OutputColumn = facts.columns[i]
+        for k in 0..i {
+            if facts.columns[k].name == column.name { c.add(q.file, column.line, "two output columns are called `${column.name}`; name one with AS") }
+        }
+        let wanted = try { blood_type(catalog, column.type_oid, column.brand)? } catch {
+            Refusal { what, .. } => {
+                c.add(q.file, column.line, "column `${column.name}`: not supported: $what")
+                continue
+            }
+        }
+        let full = if column.not_null { wanted.show() } else { "Option<${wanted.show()}>" }
+        let .Some(at) = fields.find_index({ f => f.column == column.name }) else {
+            c.add(q.file, column.line, "column `${column.name}` has no field in ${named.name}; expected `${field_spelling(column.name)}: $full`")
+            continue
+        }
+        let field: view SourceField = fields[at]
+        let (base, optional) = split_option(field.ty)
+        let place = "${named.name}.${field.name}"
+        if mismatch(sources, declared.home, base, wanted) is .Some(why) {
+            c.add(declared.file, field.line, "$place: $why")
+        }
+        if optional && column.not_null { c.add(declared.file, field.line, "$place: column `${column.name}` is never null; expected $full, found ${field.ty}") }
+        if !optional && !column.not_null { c.add(declared.file, field.line, "$place: column `${column.name}` can be null; expected $full, found ${field.ty}") }
+    }
+    for field in fields {
+        if !facts.columns.any({ column => column.name == field.column }) {
+            c.add(declared.file, field.line, "${named.name}.${field.name}: the query has no output column `${field.column}`")
+        }
+    }
+}
+
+priv fn compare_params(mut c: Checked, catalog: Catalog, sources: Sources, q: Query, facts: QueryFacts) {
+    for u in facts.uses {
+        if u is .Clash { column, wanted, found } { c.add(q.file, q.line, "$column is $wanted, but it is put next to $found") }
+    }
+    let count = facts.param_types.len()
+    let .Some(named) = q.params else {
+        if count > 0 { c.add(q.file, q.line, "it uses $$1 to $$$count, but the header has no `-- params:`") }
+        return
+    }
+    let .Some(declared) = struct_fields(mut c, sources, named) else { return }
+    let .Struct(fields) = declared.body else { return }
+    if fields.len() != count { c.add(declared.file, declared.line, "${named.name} has ${fields.len()} fields for $count parameters; field n is $$n") }
+    for i in 0..std.num.min(count, fields.len()) {
+        let field: view SourceField = fields[i]
+        let (base, optional) = split_option(field.ty)
+        let place = "${named.name}.${field.name} ($$${i + 1})"
+        let wanted: Brand = .Plain
+        let as_list = false
+        let id_place = ""
+        let plain_place = ""
+        for u in facts.uses {
+            let .Param { number, list, wanted: asked, column, stored_not_null } = u else { continue }
+            if number != i + 1 { continue }
+            if asked is .Id(name) {
+                if wanted is .Id(other) && other != name { c.add(q.file, q.line, "$$${i + 1} is used as $other and as $name") }
+                wanted = asked.clone()
+                as_list = list
+                id_place = column.clone()
+            } else { plain_place = column.clone() }
+            if stored_not_null && optional { c.add(declared.file, field.line, "$place: $column is NOT NULL; expected $base, found ${field.ty}") }
+        }
+        if wanted is .Id(name) && !plain_place.is_empty() { c.add(q.file, q.line, "$$${i + 1} is used as $name ($id_place) and as plain text ($plain_place)") }
+        let expected = try { if as_list { list_type(catalog, facts.param_types[i], wanted)? } else { blood_type(catalog, facts.param_types[i], wanted)? } } catch {
+            Refusal { what, .. } => {
+                c.add(q.file, q.line, "parameter $$${i + 1}: not supported: $what")
+                continue
+            }
+        }
+        if mismatch(sources, declared.home, base, expected) is .Some(why) { c.add(declared.file, field.line, "$place: $why") }
+    }
+}

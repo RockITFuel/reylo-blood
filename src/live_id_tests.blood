@@ -1,0 +1,113 @@
+/// Id types wherever a statement compares or stores one. `a.id` is an AId, `a.t_id` and `t.id` are a
+/// TId, and `t."match"` is plain text.
+namespace reylo_blood
+
+const ID_PARAMS: str = """
+    namespace x
+    pub struct TId { pub value: str }
+    pub struct AId { pub value: str }
+    pub struct A { pub one: AId }
+    pub struct T { pub one: TId }
+    pub struct Text { pub one: str }
+    pub struct AA { pub one: AId, pub two: AId }
+    pub struct TT { pub one: TId, pub two: TId }
+    pub struct AT { pub one: AId, pub two: TId }
+    pub struct ListA { pub ids: Vec<AId> }
+    pub struct ListT { pub ids: Vec<TId> }
+    pub struct ListText { pub ids: reylo_blood.TextArray }
+    """
+
+/// Each line: the params struct or `-`, the statement, and the problems without their place.
+const ID_CASES: str = """
+    AA => DELETE FROM a WHERE id IN ($$1, $$2) =>
+    TT => DELETE FROM a WHERE id IN ($$1, $$2) => x.TT.one ($$1): expected AId, found TId; x.TT.two ($$2): expected AId, found TId
+    TT => DELETE FROM a WHERE id NOT IN ($$1, $$2) => x.TT.one ($$1): expected AId, found TId; x.TT.two ($$2): expected AId, found TId
+    ListA => DELETE FROM a WHERE id = ANY ($$1) =>
+    ListT => DELETE FROM a WHERE id = ANY ($$1) => x.ListT.ids ($$1): expected AId, found TId
+    ListText => DELETE FROM a WHERE id = ANY ($$1) => x.ListText.ids ($$1): expected Vec<AId>, found reylo_blood.TextArray
+    ListText => DELETE FROM t WHERE "match" = ANY ($$1) =>
+    A => DELETE FROM a WHERE id IS NOT DISTINCT FROM $$1 =>
+    T => DELETE FROM a WHERE id IS NOT DISTINCT FROM $$1 => x.T.one ($$1): expected AId, found TId
+    T => DELETE FROM a WHERE nullif(id, $$1) IS NULL => x.T.one ($$1): expected AId, found TId
+    AT => DELETE FROM a WHERE (id, t_id) > ($$1, $$2) =>
+    TT => DELETE FROM a WHERE (id, t_id) > ($$1, $$2) => x.TT.one ($$1): expected AId, found TId
+    T => DELETE FROM a WHERE CASE id WHEN $$1 THEN true END => x.T.one ($$1): expected AId, found TId
+    A => DELETE FROM a WHERE id = coalesce($$1, id) =>
+    T => DELETE FROM a WHERE id = coalesce($$1, id) => x.T.one ($$1): expected AId, found TId
+    T => DELETE FROM a WHERE id = (SELECT $$1) => x.T.one ($$1): expected AId, found TId
+    T => DELETE FROM a WHERE coalesce(t_id, $$1) IS NOT NULL =>
+    A => DELETE FROM a WHERE coalesce(t_id, $$1) IS NOT NULL => x.A.one ($$1): expected TId, found AId
+    A => DELETE FROM a WHERE EXISTS (SELECT t_id FROM a UNION SELECT $$1) => x.A.one ($$1): expected TId, found AId
+    A => DELETE FROM a WHERE EXISTS (VALUES (a.t_id), ($$1)) => x.A.one ($$1): expected TId, found AId
+    A => DELETE FROM a WHERE $$1 IN (SELECT id FROM a) =>
+    T => DELETE FROM a WHERE $$1 IN (SELECT id FROM a) => x.T.one ($$1): expected AId, found TId
+    T => DELETE FROM a WHERE id IN (SELECT id FROM a UNION SELECT $$1) => x.T.one ($$1): expected AId, found TId
+    A => DELETE FROM a WHERE id = $$1 AND t_id = $$1 => x.A.one ($$1): expected TId, found AId; $$1 is used as AId and as TId
+    Text => DELETE FROM a WHERE id LIKE $$1 =>
+    T => UPDATE a SET t_id = $$1 WHERE id IN (SELECT id FROM a) =>
+    TT => UPDATE a SET (t_id, id) = (SELECT $$1, $$2) => x.TT.two ($$2): expected AId, found TId
+    T => INSERT INTO a VALUES (gen_random_uuid()::text, $$1) =>
+    A => INSERT INTO a VALUES ('n', 't'), ('m', $$1) => x.A.one ($$1): expected TId, found AId
+    A => DELETE FROM a USING t WHERE a.id = $$1 AND t."match" = $$1 => $$1 is used as AId (a.id) and as plain text (t.match)
+    A => DELETE FROM a USING t WHERE $$1 = t."match" AND $$1 = a.id => $$1 is used as AId (a.id) and as plain text (t.match)
+    A => DELETE FROM a USING t WHERE a.id = $$1 AND lower(t."match") = $$1 => $$1 is used as AId (a.id) and as plain text (an expression)
+    A => DELETE FROM a WHERE id = $$1 AND $$1 IN (SELECT "match" FROM t) => $$1 is used as AId (a.id) and as plain text (a column of a subquery)
+    A => DELETE FROM a USING t WHERE a.id = $$1 AND t."match" IN (SELECT $$1) => $$1 is used as AId (a.id) and as plain text (t.match)
+    A => DELETE FROM a USING t WHERE a.id = $$1 AND coalesce($$1, t."match") = 'x' => $$1 is used as AId (a.id) and as plain text (t.match)
+    ListA => DELETE FROM a USING t WHERE a.id = ANY ($$1) AND t."match" = ANY ($$1) => $$1 is used as AId (a.id) and as plain text (t.match)
+    T => UPDATE t SET "match" = $$1 WHERE id = $$1 => $$1 is used as TId (t.id) and as plain text (t.match)
+    A => DELETE FROM a WHERE id = $$1 OR $$1 = 'x' =>
+    Text => DELETE FROM t WHERE "match" = $$1 OR lower("match") = $$1 =>
+    - => DELETE FROM a USING t WHERE coalesce(a.id, t.id) = 'x' => a.id is AId, but it is put next to t.id, which is TId, in COALESCE
+    - => DELETE FROM a USING t WHERE coalesce(a.id, t."match", t.id) = 'x' => a.id is AId, but it is put next to t.id, which is TId, in COALESCE
+    - => DELETE FROM a USING t WHERE coalesce(a.id, t."match") = 'x' =>
+    - => DELETE FROM a USING t WHERE CASE WHEN true THEN a.id ELSE t.id END = 'x' => t.id is TId, but it is put next to a.id, which is AId, in CASE
+    - => DELETE FROM a USING t WHERE CASE WHEN true THEN a.id WHEN false THEN t.id END = 'x' => a.id is AId, but it is put next to t.id, which is TId, in CASE
+    - => DELETE FROM a USING t WHERE greatest(a.id, t.id) = 'x' => a.id is AId, but it is put next to t.id, which is TId, in GREATEST or LEAST
+    - => DELETE FROM a USING t WHERE nullif(a.id, t.id) IS NULL => a.id is AId, but it is put next to TId
+    - => DELETE FROM a WHERE EXISTS (VALUES (a.id), (a.t_id)) => a.id is AId, but it is put next to a.t_id, which is TId, in VALUES
+    - => DELETE FROM a WHERE cardinality(ARRAY[id, t_id]) = 2 => a.id is AId, but it is put next to a.t_id, which is TId, in an ARRAY
+    - => DELETE FROM a WHERE cardinality(ARRAY[ARRAY[id], ARRAY[t_id]]) = 2 => a.id is AId, but it is put next to a.t_id, which is TId, in an ARRAY
+    - => DELETE FROM a WHERE EXISTS (SELECT id FROM a UNION ALL SELECT id FROM t) => a.id is AId, but it is put next to t.id, which is TId, in a UNION
+    - => DELETE FROM a WHERE EXISTS (SELECT id FROM a INTERSECT SELECT id FROM t) => a.id is AId, but it is put next to t.id, which is TId, in an INTERSECT
+    - => DELETE FROM a WHERE EXISTS (SELECT id FROM a EXCEPT SELECT id FROM t) => a.id is AId, but it is put next to t.id, which is TId, in an EXCEPT
+    - => DELETE FROM a WHERE EXISTS (SELECT 'x' UNION SELECT id FROM a UNION (SELECT "match" FROM t UNION SELECT id FROM t LIMIT 1)) => a.id is AId, but it is put next to t.id, which is TId, in a UNION
+    - => DELETE FROM a WHERE EXISTS (SELECT id FROM a UNION SELECT "match" FROM t) =>
+    - => DELETE FROM a WHERE id IN (SELECT id FROM a) =>
+    - => DELETE FROM a WHERE id IN (SELECT id FROM t) => a.id is AId, but it is put next to TId
+    - => DELETE FROM a WHERE id <> ALL (SELECT id FROM t) => a.id is AId, but it is put next to TId
+    - => DELETE FROM a WHERE (id, t_id) IN (SELECT t_id, id FROM a) => a.id is AId, but it is put next to TId; a.t_id is TId, but it is put next to AId
+    - => DELETE FROM a WHERE (id, t_id) = (SELECT t_id, t_id FROM a LIMIT 1) => a.id is AId, but it is put next to TId
+    - => DELETE FROM a WHERE id = ANY (ARRAY(SELECT id FROM t)) => a.id is AId, but it is put next to TId
+    - => DELETE FROM a WHERE id = (SELECT id FROM t LIMIT 1) => a.id is AId, but it is put next to TId
+    - => DELETE FROM a WHERE EXISTS (SELECT 1 FROM t WHERE t.id = a.id) => t.id is TId, but it is put next to AId
+    - => DELETE FROM a USING (SELECT id FROM t) s WHERE s.id = a.id => a column of a subquery is TId, but it is put next to AId
+    - => DELETE FROM a USING t WHERE a.id = t."match" => a.id is AId, but it is put next to t.match, which has no id type
+    - => DELETE FROM a USING t WHERE a.id = lower(t."match") => a.id is AId, but it is put next to an expression of which the id type is not known
+    - => DELETE FROM a WHERE id = ANY (string_to_array(t_id, ',')) => a.id is AId, but it is put next to a list of which the id type is not known
+    - => DELETE FROM a WHERE id = lower('A') OR id = ANY ('{x,y}'::text[]) =>
+    - => UPDATE a SET t_id = (SELECT id FROM a LIMIT 1) => a.t_id is TId, but it is put next to AId
+    - => UPDATE a SET (t_id, id) = (SELECT t_id, id FROM a LIMIT 1) =>
+    - => UPDATE a SET (id, t_id) = (SELECT t_id, id FROM a LIMIT 1) => a.id is AId, but it is put next to TId; a.t_id is TId, but it is put next to AId
+    - => INSERT INTO a SELECT id, "match" FROM t => a.id is AId, but it is put next to TId; a.t_id is TId, but it is put next to t.match, which has no id type
+    - => INSERT INTO a SELECT id || '-copy', t_id FROM a =>
+    """
+
+@tag("live")
+test "id types are held together in every comparison and every stored value" {
+    provide { std.sys.Host } {
+        assert_live(try with_database({ mut conn, _ =>
+            let out: Vec<str> = []
+            for line in ID_CASES.lines() {
+                let parts = line.trim().split(" =>")
+                if parts.len() < 3 { continue }
+                let header = if parts[0] == "-" { "" } else { "-- params: x.${parts[0]}\n" }
+                let sql = parts[1].trim()
+                let found = check_texts(mut conn, TWO_IDS, "-- name: Q :exec\n$header$sql", ID_PARAMS)?
+                let plain = std.text.join([p.split(": Q: ")[1].clone() for p in found], "; ")
+                if plain != parts[2].trim() { out.push("${parts[0]} $sql\n  found    $plain\n  expected ${parts[2]}") }
+            }
+            out
+        }))
+    }
+}

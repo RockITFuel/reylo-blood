@@ -1,0 +1,26 @@
+namespace reylo_blood
+
+test "a node tree gives labels, lists, sets, escapes and constant bytes" {
+    let t = NodeTree.parse("({VAR :varno 2 :varnullingrels (b 3 5) :name a\\ b :none <> :constvalue 4 [ 1 0 ] :last (i 7)})")?
+    let v = t.elements(t.root)[0]
+    assert t.is_record(v, "VAR") && t.int(v, "varno")? == 2
+    assert t.numbers(v, "varnullingrels")? == [3, 5]
+    assert t.text(v, "name")? == "a b"
+    assert t.is_null(t.field(v, "none")?)
+    assert t.node(t.field(v, "constvalue")?).items.len() == 4
+    assert t.numbers(v, "last")? == [7]
+}
+
+test "a label that is missing is refused by name" {
+    let t = NodeTree.parse("{VAR :varno 2}")?
+    let got = try { t.numbers(t.root, "varnullingrels")?; "" } catch { Refusal { what, .. } => what }
+    assert got == "a query tree without `VAR.varnullingrels` (another Postgres version?)"
+}
+
+test "a cut off node tree is refused" {
+    let refused: u64 = 0
+    for src in ["{VAR :varno 2", "(1 2", "{VAR 2}", "", "{A} {B}"] {
+        refused += try { let _ = NodeTree.parse(src)?; 0 } catch { Refusal { .. } => 1 }
+    }
+    assert refused == 5
+}

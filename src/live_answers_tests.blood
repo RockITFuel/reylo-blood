@@ -1,0 +1,141 @@
+/// The corpus tables, and the comparison of an answer with the rows a query really gives.
+namespace reylo_blood
+
+const CORPUS_SCHEMA: str = """
+    CREATE TYPE state AS ENUM ('open', 'on_hold');
+    CREATE TABLE tenant (id text PRIMARY KEY);
+    CREATE TABLE asset (
+      id text PRIMARY KEY, tenant_id text NOT NULL REFERENCES tenant, name text NOT NULL,
+      note text, n integer, code text, UNIQUE (tenant_id, name), UNIQUE (code) DEFERRABLE
+    );
+    CREATE TABLE item (
+      id text PRIMARY KEY, asset_id text REFERENCES asset, qty integer NOT NULL, note text,
+      state state NOT NULL DEFAULT 'open', closed_at timestamptz, seen_at timestamptz NOT NULL DEFAULT 'infinity'
+    );
+    CREATE UNIQUE INDEX item_open ON item (asset_id) WHERE closed_at IS NULL;
+    CREATE UNIQUE INDEX item_state ON item (asset_id, qty) WHERE state <> 'on_hold' AND note IS NOT NULL;
+    CREATE VIEW asset_view AS SELECT id, name FROM asset;
+    CREATE TABLE parent (id text PRIMARY KEY, label text NOT NULL);
+    CREATE TABLE child () INHERITS (parent);
+    ALTER TABLE child ALTER COLUMN label DROP NOT NULL;
+    CREATE TABLE guarded (id text PRIMARY KEY, qty integer NOT NULL);
+    CREATE FUNCTION drop_row() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+    CREATE TRIGGER guard BEFORE INSERT ON guarded FOR EACH ROW EXECUTE FUNCTION drop_row();
+    CREATE TABLE odd (region text NOT NULL, span interval, box point, "a b" integer);
+    CREATE TABLE slot (id text, day date NOT NULL, label text NOT NULL, PRIMARY KEY (id, day)) PARTITION BY RANGE (day);
+    CREATE TABLE slot_one PARTITION OF slot DEFAULT;
+    CREATE UNIQUE INDEX odd_region ON odd (lower(region));
+    CREATE COLLATION any_case (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+    CREATE TABLE cased (name text COLLATE any_case NOT NULL);
+    CREATE UNIQUE INDEX cased_exact ON cased (name COLLATE "C");
+    CREATE DOMAIN positive AS integer CHECK (value > 0);
+    CREATE TABLE priced (amount positive NOT NULL, total numeric NOT NULL);
+    CREATE TABLE lot (id text PRIMARY KEY, qty integer NOT NULL, note text);
+    CREATE UNIQUE INDEX lot_noted ON lot (qty) WHERE note IS NOT NULL;
+    CREATE TABLE booking (id text PRIMARY KEY, during int4range NOT NULL, spans int4multirange NOT NULL);
+    CREATE TABLE wall (at timestamp PRIMARY KEY, label text NOT NULL);
+    CREATE TABLE measure (value numeric PRIMARY KEY, code char(3) NOT NULL UNIQUE, small smallint NOT NULL UNIQUE);
+    CREATE TABLE ruled (id text PRIMARY KEY, label text NOT NULL);
+    CREATE TABLE sharded (id integer NOT NULL, label text NOT NULL) PARTITION BY LIST (id);
+    CREATE TABLE sharded_all PARTITION OF sharded DEFAULT;
+    CREATE UNIQUE INDEX sharded_id ON ONLY sharded (id);
+    CREATE FUNCTION steady() RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT chr(97 + floor(random() * 3)::int)';
+    COMMENT ON COLUMN tenant.id IS '@brand TenantId';
+    COMMENT ON COLUMN asset.id IS '@brand AssetId';
+    COMMENT ON COLUMN item.id IS '@brand ItemId';
+    """
+
+const CORPUS_ROWS: str = """
+    INSERT INTO tenant VALUES ('t'), ('u');
+    INSERT INTO asset VALUES ('a', 't', 'A', NULL, 1, 'c1'), ('b', 't', 'B', 'x', NULL, 'c2'), ('c', 'u', 'A', NULL, NULL, NULL), ('ab', 'u', 'AB', NULL, 1, NULL);
+    INSERT INTO item VALUES
+      ('a', 'a', 1, 'x', 'open', NULL), ('i2', 'a', 1, NULL, 'open', now()), ('i3', 'a', 1, 'x', 'on_hold', now()),
+      ('i4', NULL, 3, NULL, 'on_hold', NULL), ('i5', NULL, 3, 'q', 'open', NULL);
+    INSERT INTO parent VALUES ('p', 'P');
+    INSERT INTO child VALUES ('p', NULL), ('p', NULL);
+    INSERT INTO slot VALUES ('s', '2026-12-24', 'x'), ('s', '2026-12-25', 'y');
+    INSERT INTO cased VALUES ('a'), ('A');
+    INSERT INTO odd VALUES ('r', '1 day', '(1,2)', 1);
+    INSERT INTO lot VALUES ('l1', 2, NULL), ('l2', 2, NULL), ('l3', 2, 'x'), ('l4', 3, 'x');
+    INSERT INTO booking VALUES ('open', '[1,)', '{[1,)}'), ('empty', 'empty', '{}');
+    INSERT INTO wall VALUES ('2026-03-29 02:30', 'skipped'), ('2026-03-29 03:30', 'real');
+    INSERT INTO measure VALUES (0.1, 'a', 1), (0.1000000000000000055, 'b', 2);
+    INSERT INTO ruled VALUES ('never', 'stored');
+    INSERT INTO sharded VALUES (1, 'x'), (1, 'y');
+    """
+
+/// The answer for one query as one line, or the reason it is refused.
+priv fn answer(mut conn: pg.Conn, mut a: Analysis, text: str) -> str needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    let q = Query { name: "Q", rows: .Many, file: "q.sql", line: 1, params: .None, row: .None, sql: text.clone(), sql_line: 1 }
+    try {
+        let facts = describe(mut conn, mut a, q)?
+        let out = facts.rows.word()
+        for c in facts.columns {
+            let shown = try { blood_type(a.catalog, c.type_oid, c.brand)?.show().replace("reylo_blood.", "") } catch { Refusal { what, .. } => return "refused: $what" }
+            out.push(if c.not_null { " ${c.name}:$shown" } else { " ${c.name}:Option<$shown>" })
+        }
+        for m in facts.missing { out.push(" missing:$m") }
+        out
+    } catch {
+        Diagnostic { message, .. } => "refused: ${message.replace("Q: ", "")}",
+        Fault { message } => fail Fault { message: message.clone() },
+    }
+}
+
+/// What really comes back, held to the answer: no null in a column that cannot be null, and no
+/// row count the answer rules out.
+priv fn contradiction(mut conn: pg.Conn, text: str, given: Vec<str>, answer: str) -> str needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    run_script(mut conn, "starting a run", "BEGIN")?
+    defer { conn.simple_query("ROLLBACK") ?? []; () }
+    let params: Vec<pg.Param> = [pg.Param.text(p) for p in given]
+    let result = try { conn.query(text, params, 0, .None)? } catch { e => return "it does not run: $e" }
+    let parts = answer.split(" ")
+    let count = result.rows.len()
+    let fits = match parts[0] {
+        ":one" => count == 1,
+        ":optional" => count <= 1,
+        ":exec" => count == 0,
+        _ => true,
+    }
+    if !fits { return "$count rows" }
+    for row in result.rows {
+        for i in 0..row.len() {
+            if row[i].is_none() && !parts[i + 1].contains(":Option<") { return "a null in ${parts[i + 1]}" }
+        }
+    }
+    ""
+}
+
+/// Loads the schema and the rows, and reads the catalog. The time zone has a clock change.
+priv fn open_corpus(mut conn: pg.Conn, more: str) -> Analysis needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    run_script(mut conn, "corpus settings", "SET timezone = 'Europe/Amsterdam'")?
+    run_script(mut conn, "corpus schema", CORPUS_SCHEMA)?
+    run_script(mut conn, "corpus rows", CORPUS_ROWS)?
+    run_script(mut conn, "more tables", more)?
+    Analysis { catalog: Catalog.load(mut conn)?, tree: NodeTree.empty(), params: [] }
+}
+
+/// One line per case: the query, then `=> answer`, then `=> a|b` for the parameters it runs with.
+priv fn assert_corpus(cases: str) needs { std.sys.Host, std.test.Asserts } { assert_live(try corpus_failures("", cases)) }
+
+/// The same with `more` SQL after the rows of the corpus.
+priv fn assert_corpus_with(more: str, cases: str) needs { std.sys.Host, std.test.Asserts } { assert_live(try corpus_failures(more, cases)) }
+
+priv fn corpus_failures(more: str, cases: str) -> Vec<str> needs { std.sys.Host } fails { Fault } {
+    with_database({ mut conn, _ =>
+        let a = open_corpus(mut conn, more)?
+        let failures: Vec<str> = []
+        for line in cases.lines() {
+            let parts = line.split(" => ")
+            if parts.len() < 2 { continue }
+            let given: Vec<str> = if parts.len() > 2 { parts[2].split("|") } else { [] }
+            let got = answer(mut conn, mut a, parts[0])?
+            if got != parts[1] { failures.push("${parts[0]}\n  found    $got\n  expected ${parts[1]}") }
+            // An INSERT that leaves out a required column cannot run.
+            let wrong = if got.starts_with("refused") || got.contains(" missing:") { "" } else { contradiction(mut conn, parts[0], given, got)? }
+            if !wrong.is_empty() { failures.push("${parts[0]}\n  answered $got, but running it gives $wrong") }
+            std.sys.Stdio.eprintln("| `${parts[0]}` | ${if got.starts_with("refused") { "refused" } else { "passed" }} | `${got.replace("refused: ", "")}` |")
+        }
+        failures
+    })?
+}

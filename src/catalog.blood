@@ -1,0 +1,266 @@
+/// What `pg_catalog` says about the scratch database: columns, unique indexes, types and functions.
+namespace reylo_blood
+
+/// The checker cannot run at all: no server, a failing migration, a wrong argument.
+@derive(Eq, Show)
+pub struct Fault {
+    pub message: str,
+}
+
+pub struct Column {
+    pub label: str,
+    pub type_oid: u32,
+    /// `NOT NULL`, and enforced for every row a scan of this relation can give.
+    pub not_null: bool,
+    /// Has a default, an identity or a generated value, so an INSERT may leave it out.
+    pub filled: bool,
+}
+
+pub struct Relation {
+    pub oid: u32,
+    pub name: str,
+    pub kind: str,
+    /// Rules can replace a statement by others, so its row count says nothing.
+    pub has_rules: bool,
+    /// A BEFORE or INSTEAD OF row trigger can drop the row.
+    pub can_drop_rows: bool,
+    /// Inheritance children are not covered by the unique indexes of their parent.
+    pub has_children: bool,
+    /// A table with all its rows in itself and no row security policy, which could read a setting.
+    pub is_plain: bool,
+}
+
+pub struct UniqueIndex {
+    pub relid: u32,
+    pub keys: Vec<i64>,
+    pub collations: Vec<u32>,
+    /// Per key: the operators that say "equal" exactly when the index does.
+    pub equality: Vec<Vec<u32>>,
+    /// `pg_node_tree` of the WHERE of a partial index, or empty.
+    pub predicate: str,
+}
+
+pub struct PgType {
+    pub name: str,
+    pub kind: str,
+}
+
+pub struct PgFunction {
+    pub name: str,
+    /// Null in, null out. Postgres itself never calls such a function with a null.
+    pub strict: bool,
+    /// Built in, and the same answer for the same arguments in the whole statement.
+    pub fixed: bool,
+    pub trust: Trust,
+    pub builtin: bool,
+}
+
+pub struct Catalog {
+    pub columns: Map<u64, Column>,
+    /// The id type of a column: from its comment, or from the column its foreign key points at.
+    pub brands: Map<u64, str>,
+    pub relations: Map<u32, Relation>,
+    pub attnums: Map<u32, Vec<i64>>,
+    pub uniques: Vec<UniqueIndex>,
+    pub types: Map<u32, PgType>,
+    pub enum_labels: Map<u32, Vec<str>>,
+    pub functions: Map<u32, PgFunction>,
+    /// The operators called `=`, `<>`, `<`, `<=`, `>` and `>=`.
+    pub comparisons: Set<u32>,
+}
+
+pub fn Catalog.empty() -> Catalog {
+    Catalog {
+        columns: Map.new(),
+        brands: Map.new(),
+        relations: Map.new(),
+        attnums: Map.new(),
+        uniques: [],
+        types: Map.new(),
+        enum_labels: Map.new(),
+        functions: Map.new(),
+        comparisons: Set.new(),
+    }
+}
+
+pub fn column_key(relid: u32, attnum: i64) -> u64 { (relid.to_u64() << 16) | (attnum.to_u64() & 0xFFFF) }
+
+pub fn Catalog.column(c: Catalog, relid: u32, attnum: i64) -> Option<view Column> { c.columns.get_view(column_key(relid, attnum)) }
+
+pub fn Catalog.function_name(c: Catalog, oid: u32) -> str {
+    if c.functions.get_view(oid) is .Some(f) && f.builtin { f.name.clone() } else { "" }
+}
+
+pub fn Catalog.trust(c: Catalog, oid: u32) -> Trust { if c.functions.get_view(oid) is .Some(f) { f.trust } else { .Nothing } }
+
+pub fn pg_fault(context: str, e: pg.Error) -> Fault {
+    match e {
+        .Server(s) => Fault { message: "$context: ${s.message}" },
+        other => Fault { message: "$context: $other" },
+    }
+}
+
+/// Rows of a trusted catalog query as text; null reads as an empty text.
+pub fn fetch(mut conn: pg.Conn, text: str) -> Vec<Vec<str>> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let results = conn.simple_query(text)?
+    let out: Vec<Vec<str>> = []
+    for result in results {
+        for row in result.rows {
+            out.push([if cell is .Some(bytes) { std.text.from_utf8_lossy(bytes) } else { "" } for cell in row])
+        }
+    }
+    out
+}
+
+priv fn number(text: str) -> i64 { std.num.parse_i64(text) ?? 0 }
+
+priv fn numbers(text: str) -> Vec<i64> { [number(p) for p in text.split(" ") if !p.is_empty()] }
+
+pub fn Catalog.load(mut conn: pg.Conn) -> Catalog needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    let c = Catalog.empty()
+    try {
+        load_relations(mut conn, mut c)?
+        load_uniques(mut conn, mut c)?
+        load_types(mut conn, mut c)?
+        load_functions(mut conn, mut c)?
+        load_brands(mut conn, mut c)?
+    } catch {
+        Fault { message } => fail Fault { message: message.clone() },
+        e => fail pg_fault("reading pg_catalog", e),
+    }
+    c
+}
+
+/// The first oid Postgres gives to objects of users.
+const USER_OID_START: i64 = 16384
+const USER_OIDS: str = "16384"
+
+priv fn load_relations(mut conn: pg.Conn, mut c: Catalog) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    // A foreign partition does not enforce NOT NULL, so with one around no partitioned table counts.
+    let relations = fetch(mut conn, """
+        SELECT c.oid, c.relname, c.relkind, c.relhasrules, c.relhassubclass,
+          EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal
+                  AND t.tgtype & 1 = 1 AND t.tgtype & 66 <> 0),
+          c.relkind = 'r' AND NOT c.relhassubclass AND NOT c.relrowsecurity
+        FROM pg_class c WHERE c.oid >= $USER_OIDS AND c.relkind IN ('r','p','v','m','f')
+        """)?
+    for r in relations {
+        let oid = number(r[0]).to_u32()
+        c.relations.insert(oid, Relation {
+            oid,
+            name: r[1].clone(),
+            kind: r[2].clone(),
+            has_rules: r[3] == "t",
+            has_children: r[4] == "t" && r[2] == "r",
+            can_drop_rows: r[5] == "t",
+            is_plain: r[6] == "t",
+        })
+    }
+    let columns = fetch(mut conn, """
+        SELECT a.attrelid, a.attnum, a.attname, a.atttypid,
+          a.attnotnull AND ((c.relkind = 'r' AND NOT c.relhassubclass) OR (c.relkind = 'p'
+            AND NOT EXISTS (SELECT 1 FROM pg_class f WHERE f.relkind = 'f' AND f.relispartition))),
+          a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> '',
+          substring(col_description(a.attrelid, a.attnum) FROM '@brand\\s+(\\S+)')
+        FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+        WHERE a.attrelid >= $USER_OIDS AND a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r','p','v','m','f')
+        ORDER BY 1, 2
+        """)?
+    for r in columns {
+        let relid = number(r[0]).to_u32()
+        let attnum = number(r[1])
+        c.attnums.push_entry(relid, attnum)
+        let table = if c.relations.get_view(relid) is .Some(relation) { relation.name.clone() } else { "" }
+        c.columns.insert(column_key(relid, attnum), Column {
+            label: "$table.${r[2]}",
+            type_oid: number(r[3]).to_u32(),
+            not_null: r[4] == "t",
+            filled: r[5] == "t",
+        })
+        if !r[6].is_empty() { c.brands.insert(column_key(relid, attnum), r[6].clone()) }
+    }
+}
+
+/// Only indexes that hold at every moment count: valid, not deferrable, plain columns.
+///
+/// An equality counts when two rows that equal one value are equal for the index too. That holds for
+/// the built-in operator with the type of the index on both sides, and between the integer types.
+/// Other operators of the same family can join two keys: `timestamp = timestamptz` depends on the
+/// time zone and says "equal" for two moments around a clock change.
+priv fn load_uniques(mut conn: pg.Conn, mut c: Catalog) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let rows = fetch(mut conn, """
+        SELECT i.indrelid, k.keys, k.collations, k.equality, i.indpred
+        FROM pg_index i, LATERAL (
+          SELECT string_agg(i.indkey[n]::text, ' ' ORDER BY n) keys,
+            string_agg(i.indcollation[n]::text, ' ' ORDER BY n) collations,
+            string_agg((SELECT coalesce(string_agg(ao.amopopr::oid::text, ' '), '') FROM pg_opclass oc
+              JOIN pg_amop ao ON ao.amopfamily = oc.opcfamily AND ao.amopstrategy = 3 AND ao.amoppurpose = 's'
+                AND ao.amopopr < $USER_OIDS
+                AND ((ao.amoplefttype = oc.opcintype AND ao.amoprighttype = oc.opcintype)
+                  OR (ao.amoplefttype IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype)
+                    AND ao.amoprighttype IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype)))
+              WHERE oc.oid = i.indclass[n]), ',' ORDER BY n) equality
+          FROM generate_series(0, i.indnkeyatts - 1) n) k
+        WHERE i.indrelid >= $USER_OIDS AND i.indisunique AND i.indisvalid AND i.indimmediate
+          AND NOT EXISTS (SELECT 1 FROM generate_series(0, i.indnkeyatts - 1) n WHERE i.indkey[n] = 0)
+        """)?
+    for r in rows {
+        c.uniques.push(UniqueIndex {
+            relid: number(r[0]).to_u32(),
+            keys: numbers(r[1]),
+            collations: [n.to_u32() for n in numbers(r[2])],
+            equality: [[n.to_u32() for n in numbers(part)] for part in r[3].split(",")],
+            predicate: r[4].clone(),
+        })
+    }
+}
+
+priv fn load_types(mut conn: pg.Conn, mut c: Catalog) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let rows = fetch(mut conn, "SELECT oid, format_type(oid, NULL), typtype FROM pg_type")?
+    for r in rows {
+        c.types.insert(number(r[0]).to_u32(), PgType { name: r[1].clone(), kind: r[2].clone() })
+    }
+    for r in fetch(mut conn, "SELECT enumtypid, enumlabel FROM pg_enum ORDER BY enumtypid, enumsortorder")? {
+        c.enum_labels.push_entry(number(r[0]).to_u32(), r[1].clone())
+    }
+}
+
+priv fn load_functions(mut conn: pg.Conn, mut c: Catalog) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    for r in fetch(mut conn, functions_query())? {
+        c.functions.insert(number(r[0]).to_u32(), PgFunction {
+            name: r[1].clone(),
+            strict: r[2] == "t",
+            fixed: r[3] == "t",
+            trust: trust_of(r[4]),
+            builtin: r[5] == "t",
+        })
+    }
+    for r in fetch(mut conn, "SELECT oid FROM pg_operator WHERE oprname IN ('=', '<>', '<', '<=', '>', '>=')")? { c.comparisons.insert(number(r[0]).to_u32()) }
+}
+
+/// A foreign key column has the id type of the column it points at, however long the chain is.
+priv fn load_brands(mut conn: pg.Conn, mut c: Catalog) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Fault } {
+    let links = fetch(mut conn, """
+        SELECT conrelid, k.child, confrelid, k.parent
+        FROM pg_constraint, LATERAL unnest(conkey, confkey) k(child, parent)
+        WHERE contype = 'f' AND conrelid >= $USER_OIDS ORDER BY 1, 2, 3, 4
+        """)?
+    let changed = true
+    while changed {
+        changed = false
+        for r in links {
+            let child = column_key(number(r[0]).to_u32(), number(r[1]))
+            let parent = column_key(number(r[2]).to_u32(), number(r[3]))
+            let .Some(wanted) = c.brands.get_cloned(parent) else { continue }
+            let found = c.brands.get_cloned(child) ?? ""
+            if found.is_empty() {
+                c.brands.insert(child, wanted)
+                changed = true
+            } else if found != wanted {
+                fail Fault { message: "column ${column_label(c, child)} is branded $found, but its foreign key points at ${column_label(c, parent)}, which is $wanted" }
+            }
+        }
+    }
+}
+
+priv fn column_label(c: Catalog, key: u64) -> str { if c.columns.get_view(key) is .Some(column) { column.label.clone() } else { "?" } }

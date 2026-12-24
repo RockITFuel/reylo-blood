@@ -1,0 +1,186 @@
+/// The whole check, on texts and on the folders of the example.
+namespace reylo_blood
+
+priv fn lines_of(report: Report) -> Vec<str> { ["${p.file}:${p.line}: ${p.message}" for p in report.problems] }
+
+/// Checks one migration, one query file and one source file.
+priv fn check_texts(mut conn: pg.Conn, migration: str, query: str, source: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    run_script(mut conn, "an empty schema", "DROP SCHEMA public CASCADE; CREATE SCHEMA public")?
+    let sources = Sources.empty()
+    sources.add_file("a.blood", source)
+    lines_of(check_all(mut conn, [Migration { file: "m.sql", text: migration.clone() }], [NamedText { file: "q.sql", text: query.clone() }], sources)?)
+}
+
+/// The problems of a run of the tool, and what is wrong with the databases after it: the one of the
+/// URL must be as empty as it was, and the scratch database gone.
+priv fn check_dirs(mut conn: pg.Conn, url: str, queries: str, move dirs: Vec<str>) -> Vec<str> needs { std.sys.Host } fails { Fault } {
+    let scratch = scratch_name()?
+    let out: Vec<str> = try {
+        let report = check_folders_in(Options { url: url.clone(), migrations: "examples/alarms-pg/migrations", queries: queries.clone(), sources: dirs }, scratch)?
+        let lines = lines_of(report)
+        lines.push("${report.migrations} migrations, ${report.queries} queries")
+        lines
+    } catch { Fault { message } => ["fault: $message"] }
+    let left = try { fetch(mut conn, "SELECT (SELECT count(*) FROM pg_class WHERE oid >= 16384), (SELECT count(*) FROM pg_database WHERE datname = '$scratch')")? } catch { e => fail pg_fault("counting", e) }
+    if left[0] != ["0", "0"] { out.push("left behind: ${left[0]}") }
+    out
+}
+
+@tag("live")
+test "the example fits, and leaves nothing behind" {
+    provide { std.sys.Host } {
+        assert_live(try with_database({ mut conn, url =>
+            differs("problems", check_dirs(mut conn, url, "examples/alarms-pg/queries", ["examples/alarms-pg"])?, ["4 migrations, 8 queries"])
+        }))
+    }
+}
+
+@tag("live")
+test "the broken copy is caught, every mistake on its own line" {
+    provide { std.sys.Host } {
+        assert_live(try with_database({ mut conn, url =>
+            differs("problems", check_dirs(mut conn, url, "examples/alarms-pg/broken/queries", ["examples/alarms-pg"])?, [
+                "examples/alarms-pg/broken/broken.blood:9: SwappedId: alarms_broken.SwappedParams.device_id ($$1): expected DeviceId, found alarms.AlarmId",
+                "examples/alarms-pg/broken/broken.blood:15: WrongType: alarms_broken.WrongTypeRow.repeats: expected i32, found str",
+                "examples/alarms-pg/broken/broken.blood:21: NullableAsRequired: alarms_broken.SnoozeRow.snoozed_until: column `snoozed_until` can be null; expected Option<reylo_blood.Timestamptz>, found reylo_blood.Timestamptz",
+                "examples/alarms-pg/broken/broken.blood:26: ThroughView: alarms_broken.MessageRow.message: column `message` can be null; expected Option<str>, found str",
+                "examples/alarms-pg/broken/queries/broken.sql:14: NotOneRow: expected :many, found :one: nothing proves that it gives at most one row",
+                "examples/alarms-pg/broken/queries/broken.sql:28: RenamedColumn: column \"title\" does not exist",
+                "examples/alarms-pg/broken/queries/broken.sql:37: UnionOfTwo: expected :many, found :optional: nothing proves that it gives at most one row",
+                "examples/alarms-pg/broken/queries/broken.sql:43: Recursive: not supported: WITH RECURSIVE r",
+                "4 migrations, 8 queries",
+            ])
+        }))
+    }
+}
+
+const TWO_IDS: str = """
+    CREATE TABLE t (id text PRIMARY KEY, "match" text NOT NULL, region integer);
+    CREATE TABLE a (id text PRIMARY KEY, t_id text NOT NULL REFERENCES t);
+    COMMENT ON COLUMN t.id IS '@brand TId';
+    COMMENT ON COLUMN a.id IS '@brand AId';
+    """
+
+const TWO_ID_SOURCES: str = """
+    namespace x
+    pub struct TId { pub value: str }
+    pub struct AId { pub value: str }
+    pub struct One { pub id: AId }
+    @derive(sql.Row)
+    pub struct Words { pub r#match: str, pub r#region: Option<i32> }
+    pub struct Plain { pub id: AId }
+    pub struct Given { pub fallback: i32 }
+    pub struct Maybe { pub fallback: Option<i32> }
+    @derive(sql.Row)
+    pub struct Filled { pub region: i32 }
+    """
+
+@tag("live")
+test "stored values, joins on the wrong id, raw names and headers are checked" {
+    provide { std.sys.Host } {
+        assert_live(try with_database({ mut conn, _ =>
+            let out: Vec<str> = []
+            let raw = check_texts(mut conn, TWO_IDS, "-- name: W :many\n-- row: x.Words\nSELECT \"match\", region FROM t", TWO_ID_SOURCES)?
+            out.append_move(differs("raw names", raw, []))
+            let left_out = check_texts(mut conn, TWO_IDS, "-- name: I :exec\n-- params: x.One\nINSERT INTO a (id) VALUES ($$1)", TWO_ID_SOURCES)?
+            out.append_move(differs("left out", left_out, ["q.sql:1: I: the INSERT leaves out a.t_id, which is NOT NULL without a default"]))
+            let stored = check_texts(mut conn, TWO_IDS, "-- name: S :exec\n-- params: x.One\nINSERT INTO a (id, t_id) SELECT id, $$1 FROM a", TWO_ID_SOURCES)?
+            out.append_move(differs("stored", stored, ["a.blood:4: S: x.One.id ($$1): expected TId, found AId"]))
+            let joined = check_texts(mut conn, TWO_IDS, "-- name: J :exec\nDELETE FROM a USING t WHERE t.id = a.id", TWO_ID_SOURCES)?
+            out.append_move(differs("joined", joined, ["q.sql:1: J: t.id is TId, but it is put next to AId"]))
+            let given = check_texts(mut conn, TWO_IDS, "-- name: G :many\n-- params: x.Given\n-- row: x.Filled\nSELECT coalesce(region, $$1) AS region FROM t", TWO_ID_SOURCES)?
+            out.append_move(differs("a parameter that is never null", given, []))
+            let maybe = check_texts(mut conn, TWO_IDS, "-- name: G :many\n-- params: x.Maybe\n-- row: x.Filled\nSELECT coalesce(region, $$1) AS region FROM t", TWO_ID_SOURCES)?
+            out.append_move(differs("a parameter that can be null", maybe, ["a.blood:11: G: x.Filled.region: column `region` can be null; expected Option<i32>, found i32"]))
+            let headers = check_texts(mut conn, TWO_IDS, "-- name: P :many\n-- row: x.Plain\nSELECT id FROM a WHERE id = $$1\n-- name: P :many\n-- row: x.Gone\nSELECT id FROM a", TWO_ID_SOURCES)?
+            out.append_move(differs("headers", headers, [
+                "a.blood:7: P: x.Plain needs @derive(sql.Row)",
+                "q.sql:1: P: expected :optional, found :many: it gives one row or none",
+                "q.sql:1: P: it uses $$1 to $$1, but the header has no `-- params:`",
+                "q.sql:4: P: a second query with this name",
+                "q.sql:5: P: no struct x.Gone in the Blood sources (write its full name)",
+            ]))
+            out
+        }))
+    }
+}
+
+@tag("live")
+test "a migration that fails stops the check at its line" {
+    provide { std.sys.Host } {
+        assert_live(try with_database({ mut conn, _ =>
+            let query = "-- name: A :exec\nDELETE FROM t"
+            let out: Vec<str> = []
+            let failing = check_texts(mut conn, "CREATE TABLE t (a int);\nALTER TABLE t ADD b nope;", query, "")?
+            out.append_move(differs("failing", failing, ["m.sql:2: type \"nope\" does not exist"]))
+            let leaving = check_texts(mut conn, "SELECT 1;\nCOMMIT;", query, "")?
+            let calls = check_texts(mut conn, "CREATE TABLE t (a text)", "-- name: A :exec\nDELETE FROM t\nWHERE a = pg_read_file('x')", "")?
+            out.append_move(differs("a query that reads a file", calls, ["q.sql:3: A: not supported: pg_read_file, which reaches outside the database"]))
+            let atomic = check_texts(mut conn, "CREATE TABLE t (a int); CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;", query, "")?
+            out.append_move(differs("a function with a body of statements", atomic, []))
+            // With this setting a backslash hides a quote, so Postgres sees two statements where the guard saw one.
+            let unseen = check_texts(mut conn, "CREATE TABLE t (a int); DO $$$$ BEGIN EXECUTE 'SET standard_conforming_strings = off'; END $$$$;\nSELECT '\\''; COMMENT ON TABLE t IS 'x'; --'", query, "")?
+            out.append_move(differs("a statement the guard did not see", unseen, ["m.sql:2: cannot insert multiple commands into a prepared statement"]))
+            run_script(mut conn, "the setting of before", "RESET standard_conforming_strings")?
+            let halfway = check_texts(mut conn, "CREATE TABLE t (a int);\nDO $$$$ BEGIN COMMIT; END $$$$", query, "")?
+            out.append_move(differs("a commit halfway", halfway, ["m.sql:2: invalid transaction termination"]))
+            let hidden = check_texts(mut conn, "CREATE SCHEMA other; DO $$$$ BEGIN EXECUTE 'SET search_path = other'; END $$$$; CREATE TABLE public.t (a int)", query, "")?
+            out.append_move(differs("a setting left by a DO block", hidden, []))
+            let temporary = check_texts(mut conn, "CREATE TEMP TABLE only_here (a int)", "-- name: A :exec\nDELETE FROM only_here", "")?
+            out.append_move(differs("a table of the session of the migrations", temporary, ["q.sql:2: A: relation \"only_here\" does not exist"]))
+            let own_schema = "DO $$$$ BEGIN EXECUTE format('CREATE SCHEMA %I CREATE TABLE of_user (a int)', current_user); END $$$$"
+            let unqualified = check_texts(mut conn, own_schema, "-- name: A :exec\nDELETE FROM of_user", "")?
+            out.append_move(differs("a schema with the name of the user", unqualified, ["q.sql:2: A: relation \"of_user\" does not exist"]))
+            out.append_move(differs("leaving", leaving, ["m.sql:2: COMMIT is not supported in a migration: a file is one transaction that changes its own database and nothing else"]))
+            let clash = "$TWO_IDS;COMMENT ON COLUMN a.t_id IS '@brand AId'"
+            let brands: Vec<str> = []
+            try { brands.append_move(check_texts(mut conn, clash, query, "")?) } catch { Fault { message } => brands.push(message.clone()) }
+            out.append_move(differs("brands", brands, ["column a.t_id is branded AId, but its foreign key points at t.id, which is TId"]))
+            out
+        }))
+    }
+}
+
+@tag("live")
+test "a check that cannot run leaves no database" {
+    provide { std.sys.Host } {
+        assert_live(try with_database({ mut conn, url =>
+            // The catalog is refused after the migrations: a fault, with the database already there.
+            let scratch = scratch_name()?
+            let folder = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/$scratch"
+            try {
+                std.sys.Fs.make_dir_all(folder)?
+                std.sys.write_text("$folder/1.sql", "$TWO_IDS;COMMENT ON COLUMN a.t_id IS '@brand AId'")?
+            } catch { std.sys.IoError { path, .. } => fail Fault { message: "cannot write $path" } }
+            let said = try {
+                check_folders_in(Options { url: url.clone(), migrations: folder.clone(), queries: "examples/alarms-pg/queries", sources: ["examples/alarms-pg"] }, scratch)?
+                "no fault"
+            } catch { Fault { message } => message }
+            try { std.sys.Fs.remove_tree(folder)? } catch { std.sys.IoError { path, .. } => fail Fault { message: "cannot remove $path" } }
+            let left = try { fetch(mut conn, "SELECT count(*) FROM pg_database WHERE datname = '$scratch'")? } catch { e => fail pg_fault("counting", e) }
+            differs("fault and databases", [said, left[0][0].clone()], ["column a.t_id is branded AId, but its foreign key points at t.id, which is TId", "0"])
+        }))
+    }
+}
+
+@tag("live")
+test "the unix socket works" {
+    provide { std.sys.Host } {
+        assert_live(try with_database({ mut _conn, url =>
+            let own = connect_local(url, std.sys.Env.var("REYLO_BLOOD_TEST_SOCKET") ?? "/tmp/.s.PGSQL.5432", "")?
+            defer own.close()
+            let row = try { fetch(mut own, "SELECT inet_client_addr() IS NULL")? } catch { e => fail pg_fault("asking the address", e) }
+            differs("no client address", row[0].clone(), ["t"])
+        }))
+    }
+}
+
+test "another machine is refused before a connection" {
+    provide { std.sys.Host } {
+        let refused = try {
+            connect_local("postgres://u@db.example.com/x", "", "")?.close()
+            ""
+        } catch { Fault { message } => message }
+        assert refused == "db.example.com is not this machine; the connection is not encrypted, so only localhost is allowed"
+    }
+}

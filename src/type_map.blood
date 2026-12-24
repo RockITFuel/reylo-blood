@@ -1,0 +1,130 @@
+/// Which Blood type a Postgres type becomes. The left side is what `sql.pg` decodes in v0.0.22.
+namespace reylo_blood
+
+pub enum BloodType {
+    /// A built-in type or one of `values.blood`, by full name.
+    Named(str),
+    /// A Blood enum with one variant per label.
+    Labels { pg_name: str, labels: Vec<str> },
+    /// A struct with one `str` field.
+    Branded(str),
+    /// `Vec` of such a struct, for the parameter in `id = ANY ($1)`.
+    BrandedList(str),
+}
+
+/// The Blood type for a Postgres type without a brand, or none when it is not supported.
+pub fn plain_type(pg_name: str) -> Option<str> {
+    let name = match pg_name {
+        "boolean" => "bool",
+        "smallint" => "i16",
+        "integer" => "i32",
+        "bigint" => "i64",
+        "real" => "f32",
+        "double precision" => "f64",
+        "text" | "character varying" | "character" => "str",
+        "bytea" => "Vec<u8>",
+        "timestamp with time zone" => "reylo_blood.Timestamptz",
+        "date" => "reylo_blood.Date",
+        "uuid" => "reylo_blood.Uuid",
+        "numeric" => "reylo_blood.Numeric",
+        "jsonb" | "json" => "reylo_blood.Jsonb",
+        "text[]" | "character varying[]" => "reylo_blood.TextArray",
+        _ => "",
+    }
+    if name.is_empty() { .None } else { .Some("$name") }
+}
+
+pub fn blood_type(c: Catalog, type_oid: u32, brand: Brand) -> BloodType fails { Refusal } {
+    let .Some(ty) = c.types.get_view(type_oid) else { fail Refusal { what: "the Postgres type with oid $type_oid" } }
+    if ty.kind == "e" { return .Labels { pg_name: ty.name.clone(), labels: c.enum_labels.get_cloned(type_oid) ?? [] } }
+    let .Some(plain) = plain_type(ty.name) else { fail Refusal { what: "the Postgres type `${ty.name}`" } }
+    if brand is .Id(name) {
+        if plain != "str" { fail Refusal { what: "the brand $name on a column of type `${ty.name}` (a brand holds text)" } }
+        return .Branded(name.clone())
+    }
+    .Named(plain)
+}
+
+/// The Blood type for an array parameter whose elements have a brand.
+pub fn list_type(c: Catalog, type_oid: u32, brand: Brand) -> BloodType fails { Refusal } {
+    let plain = blood_type(c, type_oid, .Plain)?
+    let .Id(name) = brand else { return plain }
+    if plain is .Named(list) && list == "reylo_blood.TextArray" { return .BrandedList(name.clone()) }
+    fail Refusal { what: "a list of $name in the type `${plain.show()}` (a brand holds text)" }
+}
+
+/// `awaiting_pickup` is `AwaitingPickup`. None when a label is no name in Blood.
+pub fn variant_of(label: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let upper = true
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if b == '_' {
+            upper = true
+            continue
+        }
+        if !std.text.is_ascii_alnum(b) || (out.is_empty() && std.text.is_ascii_digit(b)) { return .None }
+        out.push_byte(if upper { std.text.ascii_upper(b) } else { b })
+        upper = false
+    }
+    if out.is_empty() { .None } else { .Some(std.text.from_utf8_lossy(out)) }
+}
+
+/// The name to show in a message.
+pub fn BloodType.show(t: BloodType) -> str {
+    match t {
+        .Named(name) => name.clone(),
+        .Labels { pg_name, .. } => variant_of(pg_name) ?? pg_name.clone(),
+        .Branded(name) => name.clone(),
+        .BrandedList(name) => "Vec<$name>",
+    }
+}
+
+/// `Option<T>` gives `T` and true.
+pub fn split_option(ty: str) -> (str, bool) {
+    if !ty.starts_with("Option<") || !ty.ends_with(">") { return ("$ty", false) }
+    let inner: view str = ty[7..ty.len() - 1]
+    (inner.to_owned(), true)
+}
+
+/// Why a field type does not fit, or none when it does.
+pub fn mismatch(sources: Sources, home: str, found: str, wanted: BloodType) -> Option<str> {
+    match wanted {
+        .Named(name) => {
+            let bare = name.split(".").len() == 1
+            let same = found == name || (!bare && home == "reylo_blood" && "reylo_blood.$found" == name)
+            if same { .None } else { .Some("expected $name, found $found") }
+        }
+        .Branded(name) => {
+            let .Some(declared) = sources.find(home, found) else { return .Some("expected $name, found $found") }
+            if last_segment(declared.full) != name { return .Some("expected $name, found $found") }
+            if declared.body is .Unsupported(why) { return .Some("$found is not supported: $why") }
+            let one_text = declared.body is .Struct(fields) && fields.len() == 1 && fields[0].ty == "str"
+            if one_text { .None } else { .Some("$found must be a struct with one `str` field to be an id type") }
+        }
+        .BrandedList(name) => {
+            if !found.starts_with("Vec<") || !found.ends_with(">") { return .Some("expected Vec<$name>, found $found") }
+            let element: str = found[4..found.len() - 1].clone()
+            mismatch(sources, home, element, .Branded(name.clone()))
+        }
+        .Labels { pg_name, labels } => {
+            let shown = wanted.show()
+            let .Some(declared) = sources.find(home, found) else { return .Some("expected an enum for `$pg_name` such as $shown, found $found") }
+            if declared.body is .Unsupported(why) { return .Some("$found is not supported: $why") }
+            let .Enum { variants, plain } = declared.body else { return .Some("expected an enum for `$pg_name` such as $shown, found $found") }
+            if last_segment(declared.full) != shown { return .Some("expected $shown (the enum for `$pg_name`), found $found") }
+            if !plain { return .Some("$found has variants with fields, `$pg_name` has only labels") }
+            let expected: Vec<str> = []
+            for label in labels {
+                let .Some(variant) = variant_of(label) else { return .Some("label `$label` of `$pg_name` cannot be a Blood variant") }
+                if expected.contains(variant) { return .Some("two labels of `$pg_name` become the variant $variant, `$label` is the second") }
+                if !variants.contains(variant) { return .Some("$found has no variant $variant for label `$label` of `$pg_name`") }
+                expected.push(variant)
+            }
+            for v in variants {
+                if !expected.contains(v) { return .Some("$found has a variant $v that `$pg_name` has no label for") }
+            }
+            .None
+        }
+    }
+}

@@ -1,0 +1,61 @@
+/// The check itself, on texts instead of files.
+namespace reylo_blood
+
+pub struct NamedText {
+    pub file: str,
+    pub text: str,
+}
+
+pub struct Report {
+    pub queries: u64,
+    pub migrations: u64,
+    pub problems: Vec<Diagnostic>,
+}
+
+/// Opens a plaintext connection to this machine. `pkg/tls` is unaudited and nothing here is
+/// encrypted, so a server elsewhere is refused.
+/// `database` stands in for the one in the URL when it is not empty.
+pub fn connect_local(url: str, socket: str, database: str) -> pg.Conn needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Unix } fails { Fault } {
+    let config = try { pg.Config.from_url(url)? } catch { e => fail pg_fault("database URL", e) }
+    config.sslmode = .Disable
+    if !database.is_empty() { config.database = database.clone() }
+    if !socket.is_empty() {
+        let fd = try { std.sys.Unix.connect(socket)? } catch { e => fail Fault { message: "cannot connect to $socket: $e" } }
+        return try { pg.connect_with_stream(config, pg.TcpTransport.new(move fd))? } catch { e => fail pg_fault("cannot connect to $socket", e) }
+    }
+    if config.host != "localhost" && config.host != "127.0.0.1" {
+        fail Fault { message: "${config.host} is not this machine; the connection is not encrypted, so only localhost is allowed" }
+    }
+    try { pg.connect(config)? } catch { e => fail pg_fault("cannot connect to ${config.host}:${config.port}", e) }
+}
+
+/// Applies the migrations to the empty database of `conn` and checks every query.
+pub fn check_all(mut conn: pg.Conn, migrations: Vec<Migration>, query_files: Vec<NamedText>, sources: Sources) -> Report needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    let report = Report { queries: 0, migrations: migrations.len(), problems: apply_migrations(mut conn, migrations) }
+    // Queries against half a schema would only repeat the same mistake.
+    if report.problems.len() > 0 { return report }
+    reset_session(mut conn)?
+    let analysis = Analysis { catalog: Catalog.load(mut conn)?, tree: NodeTree.empty(), params: [] }
+    let seen: Vec<str> = []
+    for f in query_files {
+        let parsed = QueryFile.parse(f.file, f.text)
+        for p in parsed.problems { report.problems.push(p.clone()) }
+        for q in parsed.queries {
+            report.queries += 1
+            if seen.contains(q.name) {
+                report.problems.push(Diagnostic { file: q.file.clone(), line: q.line, message: "${q.name}: a second query with this name" })
+            }
+            seen.push(q.name.clone())
+            analysis.params = param_facts(sources, q)
+            try {
+                let facts = describe(mut conn, mut analysis, q)?
+                for p in compare(analysis.catalog, sources, q, facts) { report.problems.push(p.clone()) }
+            } catch {
+                Diagnostic { file, line, message } => report.problems.push(Diagnostic { file: file.clone(), line, message: message.clone() }),
+                Fault { message } => fail Fault { message: message.clone() },
+            }
+        }
+    }
+    report.problems.sort_by { x, y => if x.file == y.file { x.line.cmp(y.line) } else { x.file.cmp(y.file) } }
+    report
+}

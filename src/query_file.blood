@@ -1,0 +1,143 @@
+/// The annotated `.sql` files. A query starts at its header and runs to the next one:
+///
+///     -- name: ActiveOrders :many
+///     -- params: app.ActiveOrdersParams
+///     -- row: app.ActiveOrderRow
+///     SELECT ...
+namespace reylo_blood
+
+/// How many rows a query gives. `Exec` gives none.
+@derive(Copy, Eq)
+pub enum Rows { Exec, One, Optional, Many }
+
+pub fn Rows.word(r: Rows) -> str {
+    match r {
+        .Exec => ":exec",
+        .One => ":one",
+        .Optional => ":optional",
+        .Many => ":many",
+    }
+}
+
+priv fn rows_of(word: str) -> Option<Rows> {
+    for r in [Rows.Exec, Rows.One, Rows.Optional, Rows.Many] {
+        if r.word() == word { return .Some(r) }
+    }
+    .None
+}
+
+/// A struct named in a header, and the line that names it.
+pub struct StructRef {
+    pub name: str,
+    pub line: u64,
+}
+
+pub struct Query {
+    pub name: str,
+    pub rows: Rows,
+    pub file: str,
+    pub line: u64,
+    pub params: Option<StructRef>,
+    pub row: Option<StructRef>,
+    /// The statement without its closing semicolon.
+    pub sql: str,
+    pub sql_line: u64,
+}
+
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub file: str,
+    pub line: u64,
+    pub message: str,
+}
+
+pub struct QueryFile {
+    pub queries: Vec<Query>,
+    pub problems: Vec<Diagnostic>,
+}
+
+/// The value after `-- key:` on a comment line.
+priv fn header_value(comment: str, key: str) -> Option<str> {
+    let body = comment[2..].trim()
+    if !body.starts_with("$key:") { return .None }
+    .Some(body[key.len() + 1..].trim().clone())
+}
+
+/// Reads every query of one file. A query that cannot be read becomes a problem, never a gap.
+pub fn QueryFile.parse(file: str, src: str) -> QueryFile {
+    let out = QueryFile { queries: [], problems: [] }
+    let spans = try { scan_sql(src)? } catch {
+        Refusal { what, at } => {
+            out.problems.push(Diagnostic { file: file.clone(), line: line_at(src, at.to_u64()), message: what.clone() })
+            return out
+        }
+    }
+    let starts = [i for i in 0..spans.len() if spans[i].piece is .LineComment && header_value(src[spans[i].start..spans[i].end], "name") is .Some(_)]
+    let first = if starts.len() == 0 { spans.len() } else { starts[0] }
+    let stray = for i in 0..first {
+        if !(spans[i].piece is .LineComment | .BlockComment) { break Option.Some(i) }
+    } else { Option<u64>.None }
+    if stray is .Some(i) {
+        out.problems.push(Diagnostic { file: file.clone(), line: line_at(src, spans[i].start), message: "SQL before the first `-- name:` header would never be checked" })
+    } else if starts.len() == 0 {
+        out.problems.push(Diagnostic { file: file.clone(), line: 1, message: "no query: a query starts with `-- name: Name :many`" })
+    }
+    for n in 0..starts.len() {
+        let stop = if n + 1 < starts.len() { starts[n + 1] } else { spans.len() }
+        try { out.queries.push(read_query(file, src, spans, starts[n], stop)?) } catch {
+            Diagnostic { line, message, .. } => out.problems.push(Diagnostic { file: file.clone(), line, message: message.clone() })
+        }
+    }
+    out
+}
+
+priv fn read_query(file: str, src: str, spans: Vec<SqlSpan>, from: u64, stop: u64) -> Query fails { Diagnostic } {
+    let line = line_at(src, spans[from].start)
+    let title = header_value(src[spans[from].start..spans[from].end], "name") ?? ""
+    let words = [w.clone() for w in title.split(" ") if !w.is_empty()]
+    let kind = if words.len() == 2 { rows_of(words[1]) } else { Option<Rows>.None }
+    let .Some(rows) = kind else {
+        fail Diagnostic { file: file.clone(), line, message: "expected `-- name: Name` and one of :one, :optional, :many, :exec; found `$title`" }
+    }
+    let params: Option<StructRef> = .None
+    let row: Option<StructRef> = .None
+    let body = from + 1
+    while body < stop && spans[body].piece is .LineComment {
+        let text = src[spans[body].start..spans[body].end]
+        let at = line_at(src, spans[body].start)
+        if (params.is_some() && header_value(text, "params").is_some()) || (row.is_some() && header_value(text, "row").is_some()) {
+            fail Diagnostic { file: file.clone(), line: at, message: "${words[0]}: a second `${text.trim()}`; a query has one of each" }
+        }
+        if header_value(text, "params") is .Some(name) {
+            params = .Some(StructRef { name: name.clone(), line: at })
+        } else if header_value(text, "row") is .Some(name) {
+            row = .Some(StructRef { name: name.clone(), line: at })
+        } else { break }
+        body += 1
+    }
+    for i in body..stop {
+        if !(spans[i].piece is .LineComment) { continue }
+        let text = src[spans[i].start..spans[i].end]
+        if header_value(text, "params").is_some() || header_value(text, "row").is_some() {
+            fail Diagnostic { file: file.clone(), line: line_at(src, spans[i].start), message: "${words[0]}: `${text.trim()}` is not read here; put it right under `-- name:`" }
+        }
+    }
+    let last = stop
+    while last > body && spans[last - 1].piece is .LineComment | .BlockComment | .Semicolon { last -= 1 }
+    if last == body { fail Diagnostic { file: file.clone(), line, message: "${words[0]}: no SQL under the header" } }
+    for i in body..last {
+        if spans[i].piece is .Semicolon {
+            fail Diagnostic { file: file.clone(), line: line_at(src, spans[i].start), message: "${words[0]}: more than one statement; give each its own header" }
+        }
+    }
+    Query {
+        name: words[0].clone(),
+        rows,
+        file: file.clone(),
+        line,
+        params,
+        row,
+        sql: src[spans[body].start..spans[last - 1].end].clone(),
+        sql_line: line_at(src, spans[body].start),
+    }
+}

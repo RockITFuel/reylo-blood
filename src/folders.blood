@@ -1,0 +1,44 @@
+/// The check on folders of files, as the command line tool runs it.
+namespace reylo_blood
+
+/// What to check, and the server to check it with.
+pub struct Options {
+    /// Only used to connect: the check runs in a scratch database next to this one.
+    pub url: str = "",
+    /// Path of a unix socket, or empty for TCP.
+    pub socket: str = "",
+    pub migrations: str = "",
+    pub queries: str = "",
+    pub sources: Vec<str> = [],
+}
+
+/// Makes a scratch database, applies the migrations, checks every query and drops the database.
+pub fn check_folders(options: Options) -> Report needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Unix } fails { Fault } { check_folders_in(options, scratch_name()?)? }
+
+priv fn check_folders_in(o: Options, scratch: str) -> Report needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Unix } fails { Fault } {
+    let sources = Sources.empty()
+    let read: Vec<str> = []
+    for dir in o.sources {
+        for f in read_tree(dir, ".blood")? {
+            // `--sources . --sources app` names a file twice; that is one declaration.
+            let path = std.path.normalize(f.file)
+            if read.contains(path) { continue }
+            sources.add_file(f.file, f.text)
+            read.push(path)
+        }
+    }
+    let migrations = read_migrations(o.migrations)?
+    let queries = read_tree(o.queries, ".sql")?
+    let admin = connect_local(o.url, o.socket, "")?
+    defer admin.close()
+    create_scratch(mut admin, scratch)?
+    let outcome = try check_in(o, scratch, migrations, queries, sources)
+    drop_scratch(mut admin, scratch)?
+    outcome?
+}
+
+priv fn check_in(o: Options, scratch: str, migrations: Vec<Migration>, queries: Vec<NamedText>, sources: Sources) -> Report needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Unix } fails { Fault } {
+    let conn = connect_local(o.url, o.socket, scratch)?
+    defer conn.close()
+    check_all(mut conn, migrations, queries, sources)?
+}

@@ -1,0 +1,188 @@
+/// Queries that look proven and are not: an operator, a function or a shape that holds in the usual
+/// case and fails for some row. Each one runs on rows that show the difference.
+namespace reylo_blood
+
+@tag("live")
+test "false is a value: only a condition that is TRUE proves something" {
+    provide { std.sys.Host } {
+        assert_corpus("""
+            SELECT i.qty FROM asset a LEFT JOIN item i ON i.asset_id = a.id WHERE (i.id IS NOT NULL) = $$1 => :many qty:Option<i32> => f
+            SELECT note FROM asset WHERE (note IS NOT NULL) IS NOT NULL => :many note:Option<str>
+            SELECT note FROM asset WHERE (note IS NOT NULL)::int = 0 => :many note:Option<str>
+            SELECT note FROM asset WHERE (note IS NOT NULL)::text LIKE '%' => :many note:Option<str>
+            SELECT note FROM asset WHERE (note = ANY ('{}'::text[])) = false => :many note:Option<str>
+            SELECT note FROM asset WHERE (note = ANY ($$1)) = false => :many note:Option<str> => {}
+            SELECT note FROM asset WHERE (note = 'x') = true => :many note:str
+            SELECT note FROM asset WHERE (note = 'x')::int = 1 => :many note:str
+            SELECT note FROM asset WHERE (note = 'x') IS NOT NULL => :many note:str
+            SELECT note FROM asset WHERE note = ANY ($$1) => :many note:str => {x}
+            SELECT i.qty FROM asset a LEFT JOIN item i ON i.asset_id = a.id WHERE i IS NOT NULL => :many qty:Option<i32>
+            SELECT i.qty FROM asset a LEFT JOIN item i ON i.asset_id = a.id WHERE (i IS NOT NULL) = false => :many qty:Option<i32>
+            SELECT id FROM lot WHERE qty = 2 AND note IS NOT NULL => :optional id:str
+            SELECT id FROM lot WHERE qty = 2 AND note LIKE 'x%' => :optional id:str
+            SELECT id FROM lot WHERE qty = 2 AND (note IS NOT NULL) = false => :many id:str
+            SELECT id FROM lot WHERE qty = 2 AND (note = ANY ('{}'::text[])) = false => :many id:str
+            SELECT id FROM lot WHERE qty = 2 AND (note IS NOT NULL) IS NOT NULL => :many id:str
+            """)
+    }
+}
+
+@tag("live")
+test "a function is trusted with its argument types, not by its name" {
+    provide { std.sys.Host } {
+        assert_corpus("""
+            SELECT id, lower(during) AS a, upper(during) AS b, lower(spans) AS c, upper(spans) AS d FROM booking => :many id:str a:Option<i32> b:Option<i32> c:Option<i32> d:Option<i32>
+            SELECT lower(name) AS a, upper(name) AS b, length(name) AS c FROM asset => :many a:str b:str c:i32
+            SELECT ('1'::jsonb)::int AS a, ('true'::jsonb)::bool AS b => :one a:Option<i32> b:Option<bool>
+            SELECT concat(note, 'x') AS a, concat(name, 'x') AS b, concat(VARIADIC NULL::text[]) AS c FROM asset => :many a:Option<str> b:str c:Option<str>
+            SELECT ntile(NULL::int) OVER () AS a, rank() OVER (ORDER BY id) AS b, count(*) OVER () AS c FROM item => :many a:Option<i32> b:i64 c:i64
+            SELECT current_user::text AS a, current_schema::text AS b, current_date AS c, localtimestamp::date AS d => :one a:Option<str> b:Option<str> c:Date d:Date
+            SELECT id FROM tenant WHERE id = steady() => :many id:TenantId
+            SELECT id FROM tenant WHERE id = current_setting('app.id', true) => :many id:TenantId
+            SELECT label FROM ruled WHERE label = (now() > '2020-01-01')::text => :many label:str
+            """)
+    }
+}
+
+@tag("live")
+test "a key that equals a value that moves is not one row" {
+    provide { std.sys.Host } {
+        assert_corpus("""
+            SELECT a.id FROM asset a LEFT JOIN item i ON i.id = 'a' AND a.n = 1 WHERE a.id = concat(i.asset_id, 'b') => :many id:AssetId
+            SELECT a.id FROM asset a LEFT JOIN item i ON i.id = 'a' AND a.n = 1 WHERE a.id = i.asset_id => :many id:AssetId
+            SELECT a.id FROM item i JOIN asset a ON a.id = i.asset_id WHERE i.id = 'a' => :optional id:AssetId
+            SELECT a.id FROM asset a, LATERAL (SELECT a.id AS k) x WHERE a.id = x.k => :many id:AssetId
+            SELECT a.id, x.n FROM asset a, LATERAL (SELECT count(*) AS n FROM item WHERE asset_id = a.id) x WHERE a.id = 'a' => :optional id:AssetId n:i64
+            SELECT a.name FROM (SELECT count(*)::text AS n FROM item WHERE qty > 99) s JOIN asset a ON a.id = s.n => :many name:str
+            SELECT a.name FROM (SELECT min(asset_id) AS first FROM item) s JOIN asset a ON a.id = s.first => :optional name:str
+            SELECT a.name FROM (SELECT chr(97 + floor(random() * 3)::int) AS k) s JOIN asset a ON a.id = s.k => :many name:str
+            SELECT s.k FROM (SELECT random() AS k) s, asset a WHERE a.id = 'a' => :optional k:Option<f64>
+            SELECT x.id FROM asset a, LATERAL (SELECT a.id AS id, count(*) AS n FROM asset b WHERE b.id = a.id) x WHERE a.id = 'a' => :optional id:AssetId
+            """)
+    }
+}
+
+/// Sources of a key that look like one value. `guarded_notes` shows other rows after a set_config.
+const MOVING_SOURCES: str = """
+    CREATE VIEW moving AS SELECT chr(97 + floor(random() * 3)::int) AS k;
+    CREATE TABLE guarded_notes (id text PRIMARY KEY, note text NOT NULL);
+    ALTER TABLE guarded_notes ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY by_setting ON guarded_notes USING (id = current_setting('a.k', true));
+    """
+
+@tag("live")
+test "a key from a subquery is fixed only when all of the subquery is looked at" {
+    provide { std.sys.Host } {
+        assert_corpus_with(MOVING_SOURCES, """
+            SELECT a.name FROM asset a JOIN (SELECT k FROM moving LIMIT 1) s ON a.id = s.k => :many name:str
+            SELECT a.name FROM asset a JOIN (SELECT min(k) AS k FROM moving) s ON a.id = s.k => :many name:str
+            WITH c AS (SELECT current_setting('a.k', true) AS k) SELECT a.name FROM asset a JOIN (SELECT min(k) AS k FROM c) s ON a.id = s.k WHERE set_config('a.k', a.id, true) IS NOT NULL => :many name:str
+            WITH c AS (SELECT min(asset_id) AS k FROM item) SELECT a.name FROM asset a JOIN c ON a.id = c.k => :optional name:str
+            SELECT a.name FROM asset a JOIN (SELECT min(g) AS k FROM unnest('{a}'::text[]) g) s ON a.id = s.k => :many name:str
+            SELECT a.name FROM asset a JOIN (SELECT min(id) AS k FROM guarded_notes) s ON a.id = s.k => :many name:str
+            SELECT a.name FROM asset a JOIN (SELECT min(id) AS k FROM parent) s ON a.id = s.k => :many name:str
+            SELECT a.name FROM asset a JOIN (SELECT min(v.k) AS k FROM (VALUES ('a'), ('b')) v(k)) s ON a.id = s.k => :optional name:str
+            SELECT a.name FROM asset a JOIN (SELECT asset_id AS k FROM item WHERE id = 'a') s ON a.id = s.k => :optional name:str
+            """)
+    }
+}
+
+@tag("live")
+test "a subquery that keeps some of its rows can keep others the next time" {
+    provide { std.sys.Host } {
+        assert_corpus("""
+            SELECT a.name FROM asset a JOIN (SELECT asset_id AS k FROM item LIMIT 1) s ON a.id = s.k => :many name:str
+            SELECT a.name FROM asset a JOIN (SELECT asset_id AS k FROM item ORDER BY id LIMIT 1) s ON a.id = s.k => :many name:str
+            SELECT a.name FROM asset a JOIN (SELECT min(asset_id) AS k FROM item OFFSET 0) s ON a.id = s.k => :many name:str
+            SELECT a.name FROM asset a JOIN (SELECT min(x.k) AS k FROM (SELECT asset_id AS k FROM item LIMIT 2) x) s ON a.id = s.k => :many name:str
+            SELECT a.name FROM asset a JOIN (SELECT asset_id AS k FROM item WHERE id = 'a' GROUP BY asset_id) s ON a.id = s.k => :many name:str
+            SELECT a.name FROM asset a JOIN (SELECT DISTINCT asset_id AS k FROM item WHERE id = 'a') s ON a.id = s.k => :many name:str
+            SELECT a.name FROM asset a JOIN (SELECT min(u.k) AS k FROM (SELECT note AS k FROM item UNION SELECT id FROM item) u) s ON a.id = s.k => :many name:str
+            SELECT a.name FROM asset a JOIN (SELECT max(asset_id) OVER () AS k FROM item WHERE id = 'a') s ON a.id = s.k => :many name:str
+            SELECT a.name FROM asset a JOIN (SELECT string_agg(asset_id, '') AS k FROM item) s ON a.id = s.k => :many name:str
+            SELECT a.name FROM asset a JOIN (SELECT min(name) COLLATE "default" AS k FROM cased) s ON a.id = s.k => :many name:str
+            SELECT a.name, s.k FROM asset a, (SELECT asset_id AS k FROM item LIMIT 1) s WHERE a.id = 'a' => :optional name:str k:Option<AssetId>
+            """)
+    }
+}
+
+@tag("live")
+test "an equality counts only when it is the one of the index" {
+    provide { std.sys.Host } {
+        assert_corpus("""
+            SELECT label FROM wall WHERE at = '2026-03-29 01:30+00'::timestamptz => :many label:str
+            SELECT label FROM wall WHERE at = '2026-03-29 02:30'::timestamp => :optional label:str
+            SELECT label FROM wall WHERE at = '2026-03-29'::date => :many label:str
+            SELECT code FROM measure WHERE value = 0.1::float8 => :many code:str
+            SELECT code FROM measure WHERE value = 0.1 => :optional code:str
+            SELECT code FROM measure WHERE code = 'a'::text => :many code:str
+            SELECT code FROM measure WHERE code = 'a' => :optional code:str
+            SELECT code FROM measure WHERE small = 1::bigint => :optional code:str
+            SELECT code FROM measure WHERE small = 1.0::float8 => :many code:str
+            SELECT label FROM sharded WHERE id = 1 => :many label:str
+            """)
+    }
+}
+
+@tag("live")
+test "LIMIT is read from an integer only" {
+    provide { std.sys.Host } {
+        assert_corpus("""
+            SELECT count(*) AS n FROM asset LIMIT '0.1'::real => :optional n:i64
+            SELECT count(*) AS n FROM asset LIMIT 0.4 => :optional n:i64
+            SELECT count(*) AS n FROM asset LIMIT '1'::bigint => :one n:i64
+            SELECT count(*) AS n FROM asset LIMIT '1'::smallint => :one n:i64
+            SELECT name FROM asset LIMIT 1.4::float8 => :many name:str
+            SELECT name FROM asset LIMIT '1.4'::real => :many name:str
+            SELECT name FROM asset LIMIT int4mul('1'::int, 3) => :many name:str
+            SELECT name FROM asset LIMIT 1 => :optional name:str
+            """)
+    }
+}
+
+const RULES: str = """
+    CREATE RULE ruled_update AS ON UPDATE TO ruled DO INSTEAD UPDATE lot SET qty = lot.qty RETURNING lot.id, lot.note;
+    CREATE RULE ruled_insert AS ON INSERT TO ruled DO INSTEAD
+      INSERT INTO lot SELECT 'n' || g, 9, NULL FROM generate_series(1, 2) g RETURNING lot.id, lot.note;
+    CREATE RULE ruled_delete AS ON DELETE TO ruled DO INSTEAD UPDATE lot SET qty = lot.qty RETURNING lot.id, lot.note;
+    """
+
+@tag("live")
+test "RETURNING on a table with rules gives what the rule returns" {
+    provide { std.sys.Host } {
+        assert_corpus_with(RULES, """
+            UPDATE ruled SET label = 'x' WHERE id = 'never' RETURNING id, label => :many id:Option<str> label:Option<str>
+            INSERT INTO ruled VALUES ('a', 'b') RETURNING id, label => :many id:Option<str> label:Option<str>
+            DELETE FROM ruled WHERE id = 'never' RETURNING id => refused: not supported: a table with a rule that replaces this statement by another kind
+            SELECT label FROM ruled WHERE id = 'never' => :optional label:str
+            """)
+    }
+}
+
+@tag("live")
+test "an outer join around a merged FULL JOIN column can blank it" {
+    provide { std.sys.Host } {
+        assert_corpus("""
+            SELECT x.id FROM tenant t LEFT JOIN (asset FULL JOIN item USING (id)) x ON t.id = x.id => :many id:Option<str>
+            SELECT x.id FROM tenant t JOIN (asset FULL JOIN item USING (id)) x ON t.id <> x.id => :many id:str
+            """)
+    }
+}
+
+/// `file_fdw` reads rows from a program, so a NOT NULL that nothing enforces shows as a null.
+const FOREIGN_PARTITION: str = """
+    CREATE EXTENSION file_fdw;
+    CREATE SERVER files FOREIGN DATA WRAPPER file_fdw;
+    CREATE TABLE archive (id text NOT NULL, label text NOT NULL) PARTITION BY LIST (id);
+    CREATE FOREIGN TABLE archive_old PARTITION OF archive FOR VALUES IN ('old') SERVER files OPTIONS (program 'echo old,', format 'csv');
+    """
+
+@tag("live")
+test "a foreign partition does not enforce NOT NULL" {
+    provide { std.sys.Host } {
+        assert_corpus_with(FOREIGN_PARTITION, """
+            SELECT label FROM archive => :many label:Option<str>
+            SELECT label FROM archive_old => :many label:Option<str>
+            """)
+    }
+}

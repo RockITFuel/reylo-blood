@@ -1,0 +1,23 @@
+/// One struct per kind of id, each with one text field, so one can never stand in for another.
+namespace alarms
+
+@derive(Eq, Show)
+pub struct SiteId { pub value: str }
+
+@derive(Eq, Show)
+pub struct DeviceId { pub value: str }
+
+@derive(Eq, Show)
+pub struct AlarmId { pub value: str }
+
+impl sql.FromVal for SiteId {
+    fn from_val(v: sql.Val) -> SiteId fails { sql.Error } { SiteId { value: sql.FromVal.from_val(v)? } }
+}
+
+impl sql.FromVal for DeviceId {
+    fn from_val(v: sql.Val) -> DeviceId fails { sql.Error } { DeviceId { value: sql.FromVal.from_val(v)? } }
+}
+
+impl sql.FromVal for AlarmId {
+    fn from_val(v: sql.Val) -> AlarmId fails { sql.Error } { AlarmId { value: sql.FromVal.from_val(v)? } }
+}

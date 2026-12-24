@@ -1,0 +1,208 @@
+/// Walks an analysed query. Every question starts at a chain of queries, from the outermost to the
+/// one that is asked about, because a column can come from any query around it.
+namespace reylo_blood
+
+/// What the params struct of the query declares for `$n`.
+pub struct ParamFact {
+    pub not_null: bool,
+    pub brand: str,
+}
+
+pub struct Analysis {
+    pub catalog: Catalog,
+    pub tree: NodeTree,
+    pub params: Vec<ParamFact>,
+}
+
+/// `rtekind` of a range table entry in Postgres 16.
+@derive(Copy, Eq)
+pub enum Origin { Table, Subquery, Join, Function, Values, Cte, NoTable }
+
+pub const CMD_SELECT: i64 = 1
+pub const CMD_UPDATE: i64 = 2
+pub const CMD_INSERT: i64 = 3
+pub const CMD_DELETE: i64 = 4
+
+const RTE_VALUES: i64 = 5
+
+const PARAM_GIVEN: i64 = 0
+const PARAM_SUBLINK: i64 = 2
+const PARAM_MULTIEXPR: i64 = 3
+
+/// `subLinkType` of a subquery inside an expression.
+const SUBLINK_EXISTS: i64 = 0
+const SUBLINK_VALUE: i64 = 4
+const SUBLINK_MULTIEXPR: i64 = 5
+const SUBLINK_ARRAY: i64 = 6
+
+const JOIN_INNER: i64 = 0
+const JOIN_LEFT: i64 = 1
+const JOIN_FULL: i64 = 2
+const JOIN_RIGHT: i64 = 3
+
+priv fn origin_of(a: Analysis, entry: u32) -> Origin fails { Refusal } {
+    match a.tree.int(entry, "rtekind")? {
+        0 => .Table,
+        1 => .Subquery,
+        2 => .Join,
+        3 => .Function,
+        4 => fail Refusal { what: "XMLTABLE or JSON_TABLE in FROM" },
+        RTE_VALUES => .Values,
+        6 => .Cte,
+        8 => .NoTable,
+        other => fail Refusal { what: "a FROM item of kind $other" },
+    }
+}
+
+priv fn current(chain: Vec<u32>) -> u32 { chain[chain.len() - 1] }
+
+/// The chain as it is `levels` queries further out.
+priv fn outward(chain: Vec<u32>, levels: i64) -> Vec<u32> fails { Refusal } {
+    let up = levels.to_u64()
+    if up >= chain.len() { fail Refusal { what: "a column of a query that is not in sight" } }
+    chain.slice(0, chain.len() - up)
+}
+
+priv fn inward(chain: Vec<u32>, query: u32) -> Vec<u32> {
+    let out = chain.clone()
+    out.push(query)
+    out
+}
+
+priv fn entry_of(a: Analysis, query: u32, varno: i64) -> u32 fails { Refusal } {
+    let entries = a.tree.list(query, "rtable")?
+    if varno < 1 || varno.to_u64() > entries.len() { fail Refusal { what: "a column without a FROM item" } }
+    entries[varno.to_u64() - 1]
+}
+
+/// The query behind a subquery or a WITH name.
+priv fn derived_query(a: Analysis, chain: Vec<u32>, entry: u32, origin: Origin) -> Vec<u32> fails { Refusal } {
+    if origin is .Subquery { return inward(chain, a.tree.field(entry, "subquery")?) }
+    let home = outward(chain, a.tree.int(entry, "ctelevelsup")?)?
+    let name = a.tree.text(entry, "ctename")?
+    for cte in a.tree.list(current(home), "cteList")? {
+        if a.tree.text(cte, "ctename")? == name {
+            if a.tree.flag(cte, "cterecursive")? { fail Refusal { what: "WITH RECURSIVE $name" } }
+            return inward(home, a.tree.field(cte, "ctequery")?)
+        }
+    }
+    fail Refusal { what: "the WITH query $name, which is not in sight" }
+}
+
+/// The entries a query returns: the select list, or RETURNING.
+priv fn outputs(a: Analysis, query: u32) -> Vec<u32> fails { Refusal } {
+    let label = if a.tree.int(query, "commandType")? == CMD_SELECT { "targetList" } else { "returningList" }
+    [entry for entry in a.tree.list(query, label)? if !(a.tree.flag(entry, "resjunk")?)]
+}
+
+priv fn output_entry(a: Analysis, query: u32, column: i64) -> u32 fails { Refusal } {
+    for entry in outputs(a, query)? {
+        if a.tree.int(entry, "resno")? == column { return entry }
+    }
+    fail Refusal { what: "output column $column, which the query does not have" }
+}
+
+/// A set operation reads each side from a FROM item that is a subquery.
+priv fn branch_query(a: Analysis, chain: Vec<u32>, leaf: u32) -> Vec<u32> fails { Refusal } {
+    let entry = entry_of(a, current(chain), a.tree.int(leaf, "rtindex")?)?
+    derived_query(a, chain, entry, origin_of(a, entry)?)?
+}
+
+/// Follows a column of a JOIN ... USING to the column of the table under it. A column that a FULL
+/// JOIN merges has no single one, so it stays as it is.
+priv fn beneath_join(a: Analysis, query: u32, var: u32) -> u32 fails { Refusal } {
+    if a.tree.int(var, "varlevelsup")? != 0 { return var }
+    let entry = entry_of(a, query, a.tree.int(var, "varno")?)?
+    if !(origin_of(a, entry)? is .Join) { return var }
+    let columns = a.tree.list(entry, "joinaliasvars")?
+    let attno = a.tree.int(var, "varattno")?
+    if attno < 1 || attno.to_u64() > columns.len() { return var }
+    let under = columns[attno.to_u64() - 1]
+    if a.tree.is_record(under, "VAR") && a.tree.numbers(var, "varnullingrels")?.len() == 0 { beneath_join(a, query, under)? } else { var }
+}
+
+/// Casts that keep the bytes, as from `varchar` to `text`.
+priv fn beneath_casts(a: Analysis, expr: u32) -> u32 fails { Refusal } {
+    if a.tree.is_record(expr, "RELABELTYPE") { beneath_casts(a, a.tree.field(expr, "arg")?)? } else { expr }
+}
+
+priv fn conjuncts(a: Analysis, condition: u32, mut out: Vec<u32>) fails { Refusal } {
+    if a.tree.is_null(condition) { return }
+    if a.tree.is_record(condition, "BOOLEXPR") && a.tree.text(condition, "boolop")? == "and" {
+        for part in a.tree.list(condition, "args")? { conjuncts(a, part, mut out)? }
+    } else if a.tree.node(condition).shape is .List {
+        for part in a.tree.elements(condition) { conjuncts(a, part, mut out)? }
+    } else {
+        out.push(condition)
+    }
+}
+
+/// A condition that must hold for a row, with the FROM items it can hold down to one row.
+/// The ON of a LEFT JOIN never removes a row of its left side, so it says nothing about it.
+priv struct Condition {
+    expr: u32,
+    reach: Vec<i64>,
+    /// Holds for every row, or at least for every row in which its tables are present.
+    always: bool,
+}
+
+priv fn members(a: Analysis, item: u32, mut out: Vec<i64>) fails { Refusal } {
+    match a.tree.node(item).text {
+        "RANGETBLREF" => out.push(a.tree.int(item, "rtindex")?),
+        "JOINEXPR" => {
+            members(a, a.tree.field(item, "larg")?, mut out)?
+            members(a, a.tree.field(item, "rarg")?, mut out)?
+        }
+        "FROMEXPR" => { for part in a.tree.list(item, "fromlist")? { members(a, part, mut out)? } }
+        other => fail Refusal { what: "a FROM item $other" },
+    }
+}
+
+priv fn add_conditions(a: Analysis, quals: u32, side: u32, always: bool, mut out: Vec<Condition>) fails { Refusal } {
+    let reach: Vec<i64> = []
+    members(a, side, mut reach)?
+    let parts: Vec<u32> = []
+    conjuncts(a, quals, mut parts)?
+    for expr in parts { out.push(Condition { expr, reach: reach.clone(), always }) }
+}
+
+priv fn conditions_in(a: Analysis, item: u32, mut out: Vec<Condition>) fails { Refusal } {
+    if a.tree.is_record(item, "FROMEXPR") {
+        add_conditions(a, a.tree.field(item, "quals")?, item, true, mut out)?
+        for part in a.tree.list(item, "fromlist")? { conditions_in(a, part, mut out)? }
+    } else if a.tree.is_record(item, "JOINEXPR") {
+        let left = a.tree.field(item, "larg")?
+        let right = a.tree.field(item, "rarg")?
+        let quals = a.tree.field(item, "quals")?
+        match a.tree.int(item, "jointype")? {
+            JOIN_INNER => add_conditions(a, quals, item, true, mut out)?,
+            JOIN_LEFT => add_conditions(a, quals, right, false, mut out)?,
+            JOIN_RIGHT => add_conditions(a, quals, left, false, mut out)?,
+            JOIN_FULL => (),
+            other => fail Refusal { what: "a join of type $other" },
+        }
+        conditions_in(a, left, mut out)?
+        conditions_in(a, right, mut out)?
+    }
+}
+
+priv fn conditions(a: Analysis, query: u32) -> Vec<Condition> fails { Refusal } {
+    let out: Vec<Condition> = []
+    conditions_in(a, a.tree.field(query, "jointree")?, mut out)?
+    out
+}
+
+priv fn function_of(a: Analysis, expr: u32) -> Option<view PgFunction> fails { Refusal } {
+    let label = if a.tree.is_record(expr, "FUNCEXPR") { "funcid" } else { "opfuncid" }
+    a.catalog.functions.get_view(a.tree.oid(expr, label)?)
+}
+
+/// `n` for the parameter `$n` of the query, or 0. Postgres writes other things as a PARAM too, with
+/// numbers of their own: the columns of `x IN (SELECT ...)` and of `SET (a, b) = (SELECT ...)`.
+priv fn given_param(a: Analysis, expr: u32) -> u64 fails { Refusal } {
+    if a.tree.is_record(expr, "PARAM") && a.tree.int(expr, "paramkind")? == PARAM_GIVEN { a.tree.int(expr, "paramid")?.to_u64() } else { 0 }
+}
+
+priv fn expr_at(a: Analysis, expr: u32) -> i64 {
+    a.tree.int(expr, "location") ?? -1
+}

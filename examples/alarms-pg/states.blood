@@ -1,0 +1,33 @@
+/// The Postgres enums. The check holds the variants to the labels.
+namespace alarms
+
+@derive(Copy, Eq, Show)
+pub enum DeviceState { Online, Offline, Retired }
+
+@derive(Copy, Eq, Show)
+pub enum AlarmState { Raised, Acknowledged, OnHold, Resolved }
+
+impl sql.FromVal for DeviceState {
+    fn from_val(v: sql.Val) -> DeviceState fails { sql.Error } {
+        let label: str = sql.FromVal.from_val(v)?
+        match label {
+            "online" => .Online,
+            "offline" => .Offline,
+            "retired" => .Retired,
+            _ => fail sql.Error.Decode,
+        }
+    }
+}
+
+impl sql.FromVal for AlarmState {
+    fn from_val(v: sql.Val) -> AlarmState fails { sql.Error } {
+        let label: str = sql.FromVal.from_val(v)?
+        match label {
+            "raised" => .Raised,
+            "acknowledged" => .Acknowledged,
+            "on_hold" => .OnHold,
+            "resolved" => .Resolved,
+            _ => fail sql.Error.Decode,
+        }
+    }
+}

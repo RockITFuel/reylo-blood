@@ -1,0 +1,49 @@
+namespace reylo_blood
+
+priv fn seen(dir: str, ending: str) -> str needs { std.sys.Fs } {
+    try { std.text.join([std.path.relative(dir, f.file) for f in read_tree(dir, ending)?], " ") } catch { Fault { message } => message.replace(dir, "DIR") }
+}
+
+priv fn migrations_seen(dir: str) -> str needs { std.sys.Fs } {
+    try { std.text.join([std.path.relative(dir, f.file) for f in read_migrations(dir)?], " ") } catch { Fault { message } => message.replace(dir, "DIR") }
+}
+
+test "files are read in every folder, in the order of the names" {
+    provide { std.sys.MemFs } {
+        for file in ["mm/3_c.sql", "mm/1_a.sql", "mm/2_x/migration.sql", "mm/2_x/snapshot.json", "qq/bad.SQL", "qq/sub/deep/bad.sql", "ss/a.blood", "ss/.blood/pkgs/x.blood"] {
+            std.sys.Fs.make_dir_all(std.path.parent(file)?)?
+            std.sys.Fs.write(file, std.bytes.of_str("SELECT 1"))?
+        }
+        assert migrations_seen("mm") == "1_a.sql 2_x/migration.sql 3_c.sql"
+        assert seen("qq", ".sql") == "bad.SQL sub/deep/bad.sql"
+        assert seen("ss", ".blood") == "a.blood"
+        assert seen("ss", ".sql") == "no .sql files in DIR"
+        std.sys.Fs.write("mm/2_x/down.sql", std.bytes.of_str("SELECT 1"))?
+        assert migrations_seen("mm") == "DIR/2_x/down.sql stands next to a migration.sql; a migration folder holds one .sql file"
+    }
+}
+
+/// What `read_tree` says of a folder on the real disk after each of `commands`, in which DIR is the
+/// folder above it.
+priv fn seen_after(commands: [str]) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let folder = std.r#test.TempDir.with_prefix("reylo_blood")?
+    defer folder.close_quiet()
+    let dir = folder.path()
+    std.sys.write_text("$dir/ok.sql", "SELECT 1")?
+    std.sys.Fs.make_dir_all("$dir/elsewhere")?
+    std.sys.Fs.make_dir_all("$dir/read")?
+    std.sys.write_text("$dir/read/a.sql", "SELECT 1")?
+    let _ = std.sys.run_argvs([c.replace("DIR", dir).split(" ") for c in commands], 1)?
+    seen("$dir/read", ".sql")
+}
+
+test "a link or a pipe is read or named, never passed over" {
+    provide { std.sys.Host } {
+        assert seen_after(["ln -s ../elsewhere DIR/read/more"])? == "DIR/more is a link to a folder, which is not followed; name that folder itself"
+        assert seen_after(["ln -s . DIR/read/loop"])? == "DIR/loop is a link to a folder, which is not followed; name that folder itself"
+        assert seen_after(["ln -s ../ok.sql DIR/read/b.sql"])? == "a.sql b.sql"
+        assert seen_after(["ln -s nowhere.sql DIR/read/b.sql"])? == "cannot read DIR/b.sql: No such file or directory"
+        assert seen_after(["mkfifo DIR/read/p.sql"])? == "DIR/p.sql is not a regular file"
+        assert seen_after(["mkfifo DIR/pipe", "ln -s ../pipe DIR/read/p.sql"])? == "DIR/p.sql is not a regular file"
+    }
+}
