@@ -162,5 +162,9 @@ test "values that do not decode are errors" {
         assert (try sql.FromVal.from_val<Timestamptz>(sql.text(text))).is_err()
     }
     for text in ["infinity", "0044-03-15 BC", "10000-01-01"] { assert (try sql.FromVal.from_val<Date>(sql.text(text))).is_err() }
-    for text in ["{{a,b},{c,d}}", "[2:3]={a,b}"] { assert (try sql.FromVal.from_val<TextArray>(sql.text(text))).is_err() }
+    // 1-D explicit bounds are supported by `pg.decode_text_array` in Blood 0.0.25+;
+    // multi-dimensional arrays and mismatched bounds remain errors.
+    let bounded: TextArray = sql.FromVal.from_val(sql.text("[2:3]={a,b}"))?
+    assert bounded.items == [.Some("a"), .Some("b")]
+    for text in ["{{a,b},{c,d}}", "[2:4]={a,b}", "[1:2][1:2]={{a,b},{c,d}}"] { assert (try sql.FromVal.from_val<TextArray>(sql.text(text))).is_err() }
 }

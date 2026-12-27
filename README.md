@@ -16,7 +16,7 @@ It runs as a test or as a command. `blood check` on its own does not read SQL.
 
 ## Install
 
-Blood v0.0.22 and PostgreSQL 16.
+Blood v0.0.25 and PostgreSQL 16.
 
 1. Add `sql`, which `@derive(sql.Row)` needs in your own package:
 
@@ -39,7 +39,7 @@ Blood v0.0.22 and PostgreSQL 16.
 3. Add this package and check:
 
    ```sh
-   blood pkg add github:RockITFuel/reylo-blood@v0.1.0 --name reylo_blood --caps Clock,Fs,Net,Random
+   blood pkg add github:RockITFuel/reylo-blood@v0.2.0 --name reylo_blood --caps Clock,Fs,Net,Random
    blood check
    ```
 
