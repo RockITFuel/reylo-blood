@@ -1,6 +1,6 @@
 # reylo-blood
 
-Checks the SQL queries of a [Blood](https://github.com/anomalyco/blood) program against a **real PostgreSQL** and your own migrations, before the program runs. Inspired by Reylo and [sqlx](https://github.com/launchbadge/sqlx).
+Checks the SQL queries of a [Blood](https://github.com/anomalyco/blood) program against a **real PostgreSQL** and your own migrations, before the program runs. Inspired by [Reylo](https://github.com/reylosql/reylo) (by Colin McDonnell / `@colinhacks`) and [sqlx](https://github.com/launchbadge/sqlx).
 
 You write plain `.sql` files and plain Blood structs. The check applies your migrations to a scratch database, asks Postgres to analyse each query, and compares the answer with the structs:
 
@@ -169,3 +169,11 @@ Two open issues in Blood's own Postgres packages matter when you run the queries
 ## Licence
 
 MIT
+
+## Credits & Upstream Attribution
+
+- **[Reylo (`reylosql/reylo`)](https://github.com/reylosql/reylo)** by Colin McDonnell (`@colinhacks`) — original inspiration for verifying raw SQL queries against live database schemas.
+- **[sqlx (`launchbadge/sqlx`)](https://github.com/launchbadge/sqlx)** — compile-time SQL verification design inspiration.
+- **[Blood (`anomalyco/blood`)](https://github.com/anomalyco/blood)** — language and first-party `pg`/`sql` packages.
+
+Licensed under [MIT](LICENSE).
