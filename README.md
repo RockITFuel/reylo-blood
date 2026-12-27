@@ -1,5 +1,9 @@
 # reylo-blood
 
+> [!WARNING]
+> **Experimental AI slop — not production software.**
+> This is an AI-generated experiment put online as-is in case anyone wants to waste some tokens exploring or building on it. Expect rough edges and no maintenance guarantees.
+
 Checks the SQL queries of a [Blood](https://github.com/anomalyco/blood) program against a **real PostgreSQL** and your own migrations, before the program runs. Inspired by [Reylo](https://github.com/reylosql/reylo) (by Colin McDonnell / `@colinhacks`) and [sqlx](https://github.com/launchbadge/sqlx).
 
 You write plain `.sql` files and plain Blood structs. The check applies your migrations to a scratch database, asks Postgres to analyse each query, and compares the answer with the structs:
