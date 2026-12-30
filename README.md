@@ -20,7 +20,7 @@ It runs as a test or as a command. `blood check` on its own does not read SQL.
 
 ## Install
 
-Blood v0.0.25 and PostgreSQL 16.
+Blood v0.0.28 and PostgreSQL 16.
 
 1. Add `sql`, which `@derive(sql.Row)` needs in your own package:
 

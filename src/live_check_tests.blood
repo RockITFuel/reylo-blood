@@ -168,7 +168,7 @@ test "the unix socket works" {
     provide { std.sys.Host } {
         assert_live(try with_database({ mut _conn, url =>
             let own = connect_local(url, std.sys.Env.var("REYLO_BLOOD_TEST_SOCKET") ?? "/tmp/.s.PGSQL.5432", "")?
-            defer own.close()
+            defer provide { tls.Disabled } { own.close() }
             let row = try { fetch(mut own, "SELECT inet_client_addr() IS NULL")? } catch { e => fail pg_fault("asking the address", e) }
             differs("no client address", row[0].clone(), ["t"])
         }))
@@ -177,10 +177,12 @@ test "the unix socket works" {
 
 test "another machine is refused before a connection" {
     provide { std.sys.Host } {
-        let refused = try {
-            connect_local("postgres://u@db.example.com/x", "", "")?.close()
-            ""
-        } catch { Fault { message } => message }
+        let refused = provide { tls.Disabled } {
+            try {
+                connect_local("postgres://u@db.example.com/x", "", "")?.close()
+                ""
+            } catch { Fault { message } => message }
+        }
         assert refused == "db.example.com is not this machine; the connection is not encrypted, so only localhost is allowed"
     }
 }

@@ -36,12 +36,12 @@ priv fn with_database(body: (mut pg.Conn, str) -> Vec<str> fails E) -> Vec<str> 
     let admin = try { connect_local(live_url(), "", "")? } catch {
         Fault { message } => fail Fault { message: "SKIPPED, nothing was checked: $message. Set REYLO_BLOOD_TEST_URL, or pass --skip-tag live" }
     }
-    defer admin.close()
+    defer provide { tls.Disabled } { admin.close() }
     let name = scratch_name()?
     create_scratch(mut admin, name)?
     defer { drop_scratch(mut admin, name) ?? () }
     let own = connect_local(live_url(), "", name)?
-    defer own.close()
+    defer provide { tls.Disabled } { own.close() }
     body(mut own, url_of(name))?
 }
 
