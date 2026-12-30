@@ -102,7 +102,7 @@ pub fn pg_fault(context: str, e: pg.Error) -> Fault {
 
 /// Rows of a trusted catalog query as text; null reads as an empty text.
 pub fn fetch(mut conn: pg.Conn, text: str) -> Vec<Vec<str>> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    let results = conn.simple_query(text)?
+    let results = provide { tls.Disabled } { conn.simple_query(text)? }
     let out: Vec<Vec<str>> = []
     for result in results {
         for row in result.rows {

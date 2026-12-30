@@ -38,14 +38,14 @@ priv fn run_queries() -> Vec<str> needs { std.sys.Fs, sql.Db } fails { reylo_blo
 /// Everything that can fail, so the test drops its database before it asserts.
 priv fn answers(url: str, name: str) -> Vec<str> needs { std.sys.Host } fails { reylo_blood.Fault } {
     let conn = reylo_blood.connect_local(url, "", name)?
-    defer conn.close()
+    defer provide { tls.Disabled } { conn.close() }
     for m in reylo_blood.read_migrations("examples/alarms-pg/migrations")? { reylo_blood.run_script(mut conn, m.file, m.text)? }
     reylo_blood.run_script(mut conn, "rows", ROWS)?
     let config = try { pg.Config.from_url(url)? } catch { e => fail reylo_blood.Fault { message: "url: $e" } }
     config.sslmode = .Disable
     config.database = name.clone()
     try {
-        provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(config)) } { run_queries()? }
+        provide { crypto.Unaudited, tls.Disabled, sql.pg.Open(sql.pg.PoolConfig.from_pg(config)) } { run_queries()? }
     } catch {
         reylo_blood.Fault { message } => fail reylo_blood.Fault { message: message.clone() },
         e => fail reylo_blood.Fault { message: "sql: $e" },
@@ -55,7 +55,7 @@ priv fn answers(url: str, name: str) -> Vec<str> needs { std.sys.Host } fails { 
 priv fn in_scratch() -> Vec<str> needs { std.sys.Host } fails { reylo_blood.Fault } {
     let url = std.sys.Env.var("REYLO_BLOOD_TEST_URL") ?? "postgres://${std.sys.Env.var("USER") ?? "postgres"}@localhost:5432/postgres"
     let admin = reylo_blood.connect_local(url, "", "")?
-    defer admin.close()
+    defer provide { tls.Disabled } { admin.close() }
     let name = reylo_blood.scratch_name()?
     reylo_blood.create_scratch(mut admin, name)?
     let found = try answers(url, name)

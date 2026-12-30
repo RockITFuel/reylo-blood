@@ -9,7 +9,7 @@ pub struct Timestamptz { pub value: pg.Timestamptz }
 pub struct Date { pub value: pg.Date }
 
 @derive(Copy, Eq, Show)
-pub struct Uuid { pub value: pg.Uuid }
+pub struct Uuid { pub value: std.Uuid }
 
 @derive(Eq, Show)
 pub struct Numeric { pub value: pg.Numeric }
@@ -41,7 +41,7 @@ impl sql.FromVal for Date {
 impl sql.FromVal for Uuid {
     fn from_val(v: sql.Val) -> Uuid fails { sql.Error } {
         let text = text_of(v)?
-        try { Uuid { value: pg.Uuid.parse(text)? } } catch { _ => fail sql.Error.Decode }
+        try { Uuid { value: pg.decode_uuid(text)? } } catch { _ => fail sql.Error.Decode }
     }
 }
 

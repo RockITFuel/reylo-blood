@@ -29,9 +29,9 @@ test "every type of the map decodes" {
             let config = try { pg.Config.from_url(url)? } catch { e => fail pg_fault("url", e) }
             config.sslmode = .Disable
             let row = try {
-                provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(config)) } { sql.query_one<EveryType>(EVERY_TYPE, [])? }
+                provide { crypto.Unaudited, tls.Disabled, sql.pg.Open(sql.pg.PoolConfig.from_pg(config)) } { sql.query_one<EveryType>(EVERY_TYPE, [])? }
             } catch { e => fail Fault { message: "sql: $e" } }
-            differs("types", ["${row.a} ${row.b} ${row.c.len()} ${row.d.value.to_text()} ${row.e.value.to_text()} ${row.f.value.to_text()} ${row.i.items} ${row.r#region}"], [
+            differs("types", ["${row.a} ${row.b} ${row.c.len()} ${row.d.value.to_text()} ${row.e.value.text()} ${row.f.value.to_text()} ${row.i.items} ${row.r#region}"], [
                 "1 1.5 1 2026-12-24 00000000-0000-0000-0000-000000000001 1.10 [Option.Some { value: x }, Option.None] north",
             ])
         }))

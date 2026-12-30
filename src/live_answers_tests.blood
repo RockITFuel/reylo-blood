@@ -86,9 +86,9 @@ priv fn answer(mut conn: pg.Conn, mut a: Analysis, text: str) -> str needs { std
 /// row count the answer rules out.
 priv fn contradiction(mut conn: pg.Conn, text: str, given: Vec<str>, answer: str) -> str needs { std.sys.Net, std.sys.Poll } fails { Fault } {
     run_script(mut conn, "starting a run", "BEGIN")?
-    defer { conn.simple_query("ROLLBACK") ?? []; () }
+    defer { provide { tls.Disabled } { conn.simple_query("ROLLBACK") ?? [] }; () }
     let params: Vec<pg.Param> = [pg.Param.text(p) for p in given]
-    let result = try { conn.query(text, params, 0, .None)? } catch { e => return "it does not run: $e" }
+    let result = provide { tls.Disabled } { try { conn.query(text, params, 0, .None)? } catch { e => return "it does not run: $e" } }
     let parts = answer.split(" ")
     let count = result.rows.len()
     let fits = match parts[0] {

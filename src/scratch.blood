@@ -62,7 +62,9 @@ priv fn version_problem(server_version_num: str) -> Option<str> {
 }
 
 pub fn run_script(mut conn: pg.Conn, context: str, text: str) needs { std.sys.Net, std.sys.Poll } fails { Fault } {
-    try { let _ = conn.simple_query(text)? } catch { e => fail pg_fault(context, e) }
+    provide { tls.Disabled } {
+        try { let _ = conn.simple_query(text)? } catch { e => fail pg_fault(context, e) }
+    }
 }
 
 /// Runs the migrations in order, each file as one transaction. Every file is looked at before the
@@ -82,7 +84,7 @@ pub fn apply_migrations(mut conn: pg.Conn, migrations: Vec<Migration>) -> Vec<Di
         run_steps(mut conn, steps)?
         []
     } catch { problem => {
-        conn.simple_query("ROLLBACK") ?? []
+        provide { tls.Disabled } { conn.simple_query("ROLLBACK") ?? [] }
         [problem]
     } }
 }
@@ -115,7 +117,7 @@ priv fn server_problem(file: str, first_line: u64, text: str, skipped: u64, pref
 
 /// Runs one statement on its own through the extended protocol, which takes no second statement.
 priv fn run_one(mut conn: pg.Conn, text: str) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    let _ = conn.exec(text, [], 0, .None)?
+    provide { tls.Disabled } { let _ = conn.exec(text, [], 0, .None)? }
 }
 
 /// Asks Postgres about one query. It is analysed, never executed, in a transaction of its own.
@@ -125,7 +127,7 @@ pub fn describe(mut conn: pg.Conn, mut analysis: Analysis, q: Query) -> QueryFac
         fail Diagnostic { file: q.file.clone(), line: q.sql_line + line_at(q.sql, found.0) - 1, message: "${q.name}: not supported: ${found.1}, which reaches outside the database" }
     }
     run_script(mut conn, "starting a query", "BEGIN")?
-    defer { conn.simple_query("ROLLBACK; DEALLOCATE ALL") ?? []; () }
+    defer { provide { tls.Disabled } { conn.simple_query("ROLLBACK; DEALLOCATE ALL") ?? [] }; () }
     let prepare = "PREPARE $FUNCTION AS "
     let prepared = "$prepare${q.sql}"
     try { run_one(mut conn, prepared)? } catch { e => fail server_problem(q.file, q.sql_line, prepared, prepare.len(), "${q.name}: ", e) }
