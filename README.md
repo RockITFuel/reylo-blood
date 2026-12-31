@@ -1,5 +1,7 @@
 # reylo-blood
 
+[![BloodPkg](https://bloodpkg.org/badge/rockitfuel/reylo-blood.svg)](https://bloodpkg.org/pkg/rockitfuel/reylo-blood/)
+
 > [!WARNING]
 > **Experimental AI slop — not production software.**
 > This is an AI-generated experiment put online as-is in case anyone wants to waste some tokens exploring or building on it. Expect rough edges and no maintenance guarantees.
