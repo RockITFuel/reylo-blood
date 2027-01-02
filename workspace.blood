@@ -1,6 +1,6 @@
 Workspace {
     members: [".", "cli", "examples/alarms-pg"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     grants: [
         Grant { via: ["pg", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
